@@ -46,6 +46,9 @@ class Args:
 
 
 def eval_libero(args: Args) -> None:
+    if args.replan_steps <= 0:
+        raise ValueError("replan_steps must be at least 1")
+
     # Set random seed
     np.random.seed(args.seed)
 
