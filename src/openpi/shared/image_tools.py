@@ -19,16 +19,11 @@ def resize_with_pad(
     """Replicates tf.image.resize_with_pad. Resizes an image to a target height and width without distortion
     by padding with black. If the image is float32, it must be in the range [-1, 1].
     """
-    has_batch_dim = images.ndim == 4
-    if not has_batch_dim:
-        images = images[None]  # type: ignore
-    cur_height, cur_width = images.shape[1:3]
+    *batch_shape, cur_height, cur_width, channels = images.shape
     ratio = max(cur_width / width, cur_height / height)
     resized_height = int(cur_height / ratio)
     resized_width = int(cur_width / ratio)
-    resized_images = jax.image.resize(
-        images, (images.shape[0], resized_height, resized_width, images.shape[3]), method=method
-    )
+    resized_images = jax.image.resize(images, (*batch_shape, resized_height, resized_width, channels), method=method)
     if images.dtype == jnp.uint8:
         # round from float back to uint8
         resized_images = jnp.round(resized_images).clip(0, 255).astype(jnp.uint8)
@@ -41,15 +36,11 @@ def resize_with_pad(
     pad_h1 = pad_h0 + remainder_h
     pad_w0, remainder_w = divmod(width - resized_width, 2)
     pad_w1 = pad_w0 + remainder_w
-    padded_images = jnp.pad(
+    return jnp.pad(
         resized_images,
-        ((0, 0), (pad_h0, pad_h1), (pad_w0, pad_w1), (0, 0)),
+        [(0, 0)] * len(batch_shape) + [(pad_h0, pad_h1), (pad_w0, pad_w1), (0, 0)],
         constant_values=0 if images.dtype == jnp.uint8 else -1.0,
     )
-
-    if not has_batch_dim:
-        padded_images = padded_images[0]
-    return padded_images
 
 
 def resize_with_pad_torch(
