@@ -12,14 +12,16 @@ git submodule update --init --recursive
 
 ## With Docker (recommended)
 
+The default Docker Compose setup uses EGL for headless rendering. Run it with the default checkpoint and task suite:
+
 ```bash
-# Grant access to the X11 server:
-sudo xhost +local:docker
-
-# To run with the default checkpoint and task suite:
 SERVER_ARGS="--env LIBERO" docker compose -f examples/libero/compose.yml up --build
+```
 
-# To run with glx for Mujoco instead (use this if you have egl errors):
+If EGL fails and you have a running X11 server, grant Docker access to it and try GLX:
+
+```bash
+sudo xhost +local:docker
 MUJOCO_GL=glx SERVER_ARGS="--env LIBERO" docker compose -f examples/libero/compose.yml up --build
 ```
 
