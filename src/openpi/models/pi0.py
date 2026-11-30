@@ -67,6 +67,9 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.subtask_length = config.subtask_length
+        self.fast_action_length = config.fast_action_length
+        self.flow_loss_weight = config.flow_loss_weight
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
@@ -185,6 +188,73 @@ class Pi0(_model.BaseModel):
         ar_mask = jnp.array(ar_mask)
         return tokens, input_mask, ar_mask, adarms_cond
 
+    def _token_loss(self, prefix, valid, targets):
+        # The final goal token predicts target zero. Future targets cannot be attended to.
+        teacher = self.PaliGemma.llm(targets[:, :-1], method="embed")
+        tokens = jnp.concatenate([prefix, teacher], axis=1)
+        mask = jnp.concatenate([valid, targets[:, :-1] != 0], axis=1)
+        causal = jnp.arange(tokens.shape[1]) >= prefix.shape[1]
+        (hidden, _), _ = self.PaliGemma.llm(
+            [tokens, None], positions=jnp.cumsum(mask, axis=1) - 1, mask=make_attn_mask(mask, causal)
+        )
+        last = jnp.max(jnp.where(valid, jnp.arange(valid.shape[1]), -1), axis=1)
+        first = hidden[jnp.arange(valid.shape[0]), last][:, None]
+        predictors = jnp.concatenate([first, hidden[:, prefix.shape[1] :]], axis=1)
+        logits = self.PaliGemma.llm(predictors, method="decode").astype(jnp.float32)
+        logp = jnp.take_along_axis(jax.nn.log_softmax(logits), targets[..., None], axis=-1)[..., 0]
+        return -jnp.sum(jnp.where(targets != 0, logp, 0), axis=1) / jnp.maximum(1, (targets != 0).sum(axis=1))
+
+    def _generate_subtask(self, prefix, valid):
+        # Prefill the images and goal once. Reserve fixed-size KV slots for JAX's while_loop.
+        llm = self.PaliGemma.llm
+        (hidden, _), cache = llm(
+            [prefix, None], positions=jnp.cumsum(valid, axis=1) - 1, mask=valid[:, :, None] & valid[:, None, :]
+        )
+        budget = self.subtask_length
+        cache = tuple(jnp.pad(k, ((0, 0), (0, 0), (0, budget), (0, 0), (0, 0))) for k in cache)
+        ids = jnp.zeros((valid.shape[0], budget), jnp.int32)
+        lengths = valid.sum(axis=1)
+
+        def cont(carry):
+            i, _, _, _, finished = carry
+            return (i < budget) & ~finished.all()
+
+        def step(carry):
+            i, last, cache, ids, finished = carry
+            logits = llm(last, method="decode")[:, 0]
+            # PAD and BOS are structural. The top 1152 IDs encode locations and masks.
+            logits = logits[:, :256000].at[:, 0].set(-jnp.inf).at[:, 2].set(-jnp.inf)
+            token = jnp.where(finished, 0, jnp.argmax(logits, axis=-1)).astype(jnp.int32)
+            ids = ids.at[:, i].set(token)
+            finished = finished | (token == 1)
+            mask = jnp.concatenate(
+                [valid, jnp.broadcast_to(jnp.arange(budget) < i, ids.shape), jnp.ones_like(valid[:, :1])], axis=1
+            )
+            (last, _), extended = llm(
+                [llm(token[:, None], method="embed"), None],
+                positions=(lengths + i)[:, None],
+                mask=mask[:, None, :],
+                kv_cache=cache,
+            )
+            cache = tuple(
+                k.at[:, :, prefix.shape[1] + i].set(v[:, :, -1]) for k, v in zip(cache, extended, strict=True)
+            )
+            return i + 1, last, cache, ids, finished
+
+        start = (0, hidden[:, -1:], cache, ids, jnp.zeros(valid.shape[0], dtype=bool))
+        return jax.lax.while_loop(cont, step, start)[3]
+
+    def _execution_prefix(self, prefix, valid, observation, subtask):
+        template = observation.action_prompt
+        if template is None:
+            raise ValueError("Hierarchical pi0.5 requires the action prompt template.")
+        chosen = jnp.take_along_axis(subtask, jnp.clip(-template - 1, 0, subtask.shape[1] - 1), axis=1)
+        ids = jnp.where(template < 0, jnp.where(chosen == 1, 0, chosen), template)
+        # Reuse the image embeddings, never the goal-conditioned hidden states.
+        n = observation.tokenized_prompt.shape[1]
+        tokens = jnp.concatenate([prefix[:, :-n], self.PaliGemma.llm(ids, method="embed")], axis=1)
+        return tokens, jnp.concatenate([valid[:, :-n], ids != 0], axis=1)
+
     @override
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
@@ -201,7 +271,20 @@ class Pi0(_model.BaseModel):
 
         # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        if self.subtask_length:
+            if observation.subtask_tokens is None:
+                raise ValueError("Hierarchical training requires frame-aligned subtask annotations.")
+            text_loss = self._token_loss(prefix_tokens, prefix_mask, observation.subtask_tokens)
+            prefix_tokens, prefix_mask = self._execution_prefix(
+                prefix_tokens, prefix_mask, observation, observation.subtask_tokens
+            )
+            if self.fast_action_length:
+                if observation.fast_action_tokens is None:
+                    raise ValueError("Missing FAST targets for the configured auxiliary loss.")
+                text_loss += self._token_loss(prefix_tokens, prefix_mask, observation.fast_action_tokens)
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
+        if self.subtask_length and observation.action_loss_mask is not None:
+            suffix_mask = suffix_mask & observation.action_loss_mask
         input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
         ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
         attn_mask = make_attn_mask(input_mask, ar_mask)
@@ -211,7 +294,13 @@ class Pi0(_model.BaseModel):
         )
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-        return jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        flow = jnp.mean(jnp.square(v_t - u_t), axis=-1)
+        if self.subtask_length:
+            if observation.action_loss_mask is not None:
+                mask = observation.action_loss_mask
+                flow = jnp.where(mask, flow, 0) * (flow.shape[1] / jnp.maximum(1, mask.sum(axis=1, keepdims=True)))
+            return text_loss[:, None] + self.flow_loss_weight * flow
+        return flow
 
     @override
     def sample_actions(
@@ -222,6 +311,10 @@ class Pi0(_model.BaseModel):
         num_steps: int | at.Int[at.Array, ""] = 10,
         noise: at.Float[at.Array, "b ah ad"] | None = None,
     ) -> _model.Actions:
+        actions, _ = self.sample_actions_with_subtask(rng, observation, num_steps=num_steps, noise=noise)
+        return actions
+
+    def sample_actions_with_subtask(self, rng, observation, *, num_steps=10, noise=None):
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
@@ -232,6 +325,10 @@ class Pi0(_model.BaseModel):
 
         # first fill KV cache with a forward pass of the prefix
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        subtask = None
+        if self.subtask_length:
+            subtask = self._generate_subtask(prefix_tokens, prefix_mask)
+            prefix_tokens, prefix_mask = self._execution_prefix(prefix_tokens, prefix_mask, observation, subtask)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
         _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
@@ -276,4 +373,4 @@ class Pi0(_model.BaseModel):
             return time >= -dt / 2
 
         x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
-        return x_0
+        return x_0, subtask

@@ -106,6 +106,12 @@ class Observation(Generic[ArrayT]):
     # Token loss mask (for FAST autoregressive model).
     token_loss_mask: at.Bool[ArrayT, "*b l"] | None = None
 
+    # Optional hierarchical pi0.5 fields. Only the dataset supplies subtask targets.
+    action_prompt: at.Int[ArrayT, "*b l"] | None = None
+    subtask_tokens: at.Int[ArrayT, "*b s"] | None = None
+    action_loss_mask: at.Bool[ArrayT, "*b ah"] | None = None
+    fast_action_tokens: at.Int[ArrayT, "*b f"] | None = None
+
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
         """This method defines the mapping between unstructured data (i.e., nested dict) to the structured Observation format."""
@@ -126,6 +132,10 @@ class Observation(Generic[ArrayT]):
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask"),
             token_loss_mask=data.get("token_loss_mask"),
+            action_prompt=data.get("action_prompt"),
+            subtask_tokens=data.get("subtask_tokens"),
+            action_loss_mask=data.get("action_loss_mask"),
+            fast_action_tokens=data.get("fast_action_tokens"),
         )
 
     def to_dict(self) -> at.PyTree[ArrayT]:
@@ -197,15 +207,7 @@ def preprocess_observation(
         else:
             out_masks[key] = jnp.asarray(observation.image_masks[key])
 
-    return Observation(
-        images=out_images,
-        image_masks=out_masks,
-        state=observation.state,
-        tokenized_prompt=observation.tokenized_prompt,
-        tokenized_prompt_mask=observation.tokenized_prompt_mask,
-        token_ar_mask=observation.token_ar_mask,
-        token_loss_mask=observation.token_loss_mask,
-    )
+    return observation.replace(images=out_images, image_masks=out_masks)
 
 
 @dataclasses.dataclass(frozen=True)

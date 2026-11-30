@@ -1,5 +1,6 @@
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
+import functools
 import re
 from typing import Protocol, TypeAlias, TypeVar, runtime_checkable
 
@@ -244,10 +245,18 @@ class AbsoluteActions(DataTransformFn):
         return data
 
 
+@functools.lru_cache(maxsize=4)
+def _fast_target_encoder(budget: int, path: str):
+    return _tokenizer.FASTTokenizer(budget, fast_tokenizer_path=path)
+
+
 @dataclasses.dataclass(frozen=True)
 class TokenizePrompt(DataTransformFn):
     tokenizer: _tokenizer.PaligemmaTokenizer
     discrete_state_input: bool = False
+    subtask_length: int = 0
+    fast_action_length: int = 0
+    fast_processor_path: str = "physical-intelligence/fast"
 
     def __call__(self, data: DataDict) -> DataDict:
         if (prompt := data.pop("prompt", None)) is None:
@@ -261,6 +270,23 @@ class TokenizePrompt(DataTransformFn):
 
         if not isinstance(prompt, str):
             prompt = prompt.item()
+
+        if self.subtask_length:
+            result = self.tokenizer.subtask_inputs(prompt, state, self.subtask_length)
+            label = data.pop("subtask", None)
+            if "actions" in data:
+                result["subtask_tokens"] = self.tokenizer.subtask_target(label, self.subtask_length)
+                if self.fast_action_length:
+                    actions = data["actions"]
+                    if (mask := data.get("action_loss_mask")) is not None:
+                        # FAST spans a whole chunk. Hold the last valid target beyond a segment boundary.
+                        last = np.count_nonzero(mask) - 1
+                        if last < 0:
+                            raise ValueError("A training sample must contain at least one valid action.")
+                        actions = actions[np.minimum(np.arange(len(actions)), last)]
+                    encoder = _fast_target_encoder(self.fast_action_length, self.fast_processor_path)
+                    result["fast_action_tokens"] = encoder.action_targets(actions)
+            return {**data, **result}
 
         tokens, token_masks = self.tokenizer.tokenize(prompt, state)
         return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}

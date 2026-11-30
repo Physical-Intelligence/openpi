@@ -32,11 +32,24 @@ class Pi0Config(_model.BaseModelConfig):
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
 
+    # Zero selects the original flow-only policy. A positive budget includes EOS.
+    subtask_length: int = 0
+    flow_loss_weight: float = 10.0
+    # Optional discrete-action AR supervision, independent of the flow head.
+    fast_action_length: int = 0
+    fast_processor_path: str = "physical-intelligence/fast"
+
     pytorch_compile_mode: str | None = "max-autotune"
 
     def __post_init__(self):
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
+        if self.subtask_length and (not self.pi05 or not 2 <= self.subtask_length < self.max_token_len):
+            raise ValueError("Hierarchical pi0.5 needs a subtask budget between 2 and max_token_len - 1.")
+        if self.fast_action_length and (not self.subtask_length or self.fast_action_length < 2):
+            raise ValueError("FAST supervision needs hierarchical pi0.5 and a budget of at least two tokens.")
+        if self.flow_loss_weight <= 0:
+            raise ValueError("flow_loss_weight must be positive.")
         if self.discrete_state_input is None:
             object.__setattr__(self, "discrete_state_input", self.pi05)
         if self.pytorch_compile_mode is not None:
@@ -80,6 +93,18 @@ class Pi0Config(_model.BaseModelConfig):
                 state=jax.ShapeDtypeStruct([batch_size, self.action_dim], jnp.float32),
                 tokenized_prompt=jax.ShapeDtypeStruct([batch_size, self.max_token_len], jnp.int32),
                 tokenized_prompt_mask=jax.ShapeDtypeStruct([batch_size, self.max_token_len], bool),
+                action_prompt=jax.ShapeDtypeStruct([batch_size, self.max_token_len], jnp.int32)
+                if self.subtask_length
+                else None,
+                subtask_tokens=jax.ShapeDtypeStruct([batch_size, self.subtask_length], jnp.int32)
+                if self.subtask_length
+                else None,
+                fast_action_tokens=jax.ShapeDtypeStruct([batch_size, self.fast_action_length], jnp.int32)
+                if self.fast_action_length
+                else None,
+                action_loss_mask=jax.ShapeDtypeStruct([batch_size, self.action_horizon], bool)
+                if self.subtask_length
+                else None,
             )
         action_spec = jax.ShapeDtypeStruct([batch_size, self.action_horizon, self.action_dim], jnp.float32)
 

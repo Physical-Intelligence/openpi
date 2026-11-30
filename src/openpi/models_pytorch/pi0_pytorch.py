@@ -86,6 +86,7 @@ class PI0Pytorch(nn.Module):
         super().__init__()
         self.config = config
         self.pi05 = config.pi05
+        self.subtask_length = config.subtask_length
 
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
@@ -211,12 +212,7 @@ class PI0Pytorch(nn.Module):
             att_masks += [0] * num_img_embs
 
         # Process language tokens
-        def lang_embed_func(lang_tokens):
-            lang_emb = self.paligemma_with_expert.embed_language_tokens(lang_tokens)
-            lang_emb_dim = lang_emb.shape[-1]
-            return lang_emb * math.sqrt(lang_emb_dim)
-
-        lang_emb = self._apply_checkpoint(lang_embed_func, lang_tokens)
+        lang_emb = self._apply_checkpoint(self._language_embeddings, lang_tokens)
 
         embs.append(lang_emb)
         pad_masks.append(lang_masks)
@@ -314,6 +310,69 @@ class PI0Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks, adarms_cond
 
+    def _language_embeddings(self, ids):
+        embeddings = self.paligemma_with_expert.embed_language_tokens(ids)
+        return embeddings * math.sqrt(embeddings.shape[-1])
+
+    def _text_logits(self, hidden):
+        weight = self.paligemma_with_expert.paligemma.language_model.embed_tokens.weight
+        return F.linear(hidden.to(weight.dtype), weight)
+
+    def _language_forward(self, tokens, mask, positions, cache=None, *, use_cache=False):
+        backbone = self.paligemma_with_expert
+        backbone.paligemma.language_model.config._attn_implementation = "eager"  # noqa: SLF001
+        dtype = backbone.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
+        (hidden, _), cache = backbone.forward(
+            inputs_embeds=[tokens.to(dtype), None], attention_mask=self._prepare_attention_masks_4d(mask),
+            position_ids=positions, past_key_values=cache, use_cache=use_cache,
+        )
+        return hidden, cache
+
+    def _token_loss(self, prefix, valid, targets):
+        targets = targets.long()
+        teacher = self._language_embeddings(targets[:, :-1])
+        tokens = torch.cat([prefix, teacher], dim=1)
+        mask = torch.cat([valid, targets[:, :-1] != 0], dim=1)
+        causal = (torch.arange(tokens.shape[1], device=mask.device) >= prefix.shape[1]).expand_as(mask)
+        hidden, _ = self._language_forward(tokens, make_att_2d_masks(mask, causal), mask.long().cumsum(1) - 1)
+        positions = torch.arange(valid.shape[1], device=valid.device)
+        last = positions.expand_as(valid).masked_fill(~valid, -1).amax(1)
+        first = hidden[torch.arange(valid.shape[0], device=valid.device), last][:, None]
+        logits = self._text_logits(torch.cat([first, hidden[:, prefix.shape[1]:]], 1)).float()
+        ce = F.cross_entropy(logits.transpose(1, 2), targets, ignore_index=0, reduction="none")
+        return ce.sum(1) / (targets != 0).sum(1).clamp_min(1)
+
+    def _generate_subtask(self, prefix, valid):
+        hidden, cache = self._language_forward(
+            prefix, valid[:, :, None] & valid[:, None, :], valid.long().cumsum(1) - 1, use_cache=True
+        )
+        ids = torch.zeros((valid.shape[0], self.subtask_length), dtype=torch.long, device=valid.device)
+        finished = torch.zeros_like(valid[:, 0])
+        last = hidden[:, -1:]
+        for i in range(self.subtask_length):
+            logits = self._text_logits(last)[:, 0, :256000]
+            logits[:, [0, 2]] = -torch.inf
+            token = logits.argmax(-1).masked_fill(finished, 0)
+            ids[:, i] = token
+            finished = finished | (token == 1)
+            if finished.all() or i + 1 == self.subtask_length:
+                break
+            pos = valid.sum(1, keepdim=True)
+            valid = torch.cat([valid, token[:, None] != 0], dim=1)
+            last, cache = self._language_forward(
+                self._language_embeddings(token[:, None]), valid[:, None, :], pos, cache, use_cache=True
+            )
+        return ids
+
+    def _execution_prefix(self, prefix, valid, observation, subtask):
+        template = observation.action_prompt
+        if template is None:
+            raise ValueError("Hierarchical pi0.5 requires the action prompt template.")
+        chosen = subtask.gather(1, (-template.long() - 1).clamp(0, subtask.shape[1] - 1))
+        ids = torch.where(template < 0, chosen.masked_fill(chosen == 1, 0), template)
+        n = observation.tokenized_prompt.shape[1]
+        return torch.cat([prefix[:, :-n], self._language_embeddings(ids)], 1), torch.cat([valid[:, :-n], ids != 0], 1)
+
     def forward(self, observation, actions, noise=None, time=None) -> Tensor:
         """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=True)
@@ -329,7 +388,20 @@ class PI0Pytorch(nn.Module):
         u_t = noise - actions
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        if self.subtask_length:
+            if observation.subtask_tokens is None:
+                raise ValueError("Hierarchical training requires frame-aligned subtask annotations.")
+            text_loss = self._token_loss(prefix_embs, prefix_pad_masks, observation.subtask_tokens)
+            prefix_embs, prefix_pad_masks = self._execution_prefix(
+                prefix_embs, prefix_pad_masks, observation, observation.subtask_tokens
+            )
+            if self.config.fast_action_length:
+                if observation.fast_action_tokens is None:
+                    raise ValueError("Missing FAST targets for the configured auxiliary loss.")
+                text_loss += self._token_loss(prefix_embs, prefix_pad_masks, observation.fast_action_tokens)
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, time)
+        if self.subtask_length and observation.action_loss_mask is not None:
+            suffix_pad_masks = suffix_pad_masks & observation.action_loss_mask
         if (
             self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
             == torch.bfloat16
@@ -371,11 +443,23 @@ class PI0Pytorch(nn.Module):
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
-        return F.mse_loss(u_t, v_t, reduction="none")
+        flow = F.mse_loss(u_t, v_t, reduction="none")
+        if self.subtask_length:
+            if observation.action_loss_mask is not None:
+                mask = observation.action_loss_mask
+                flow = flow.masked_fill(~mask[..., None], 0)
+                flow = flow * (flow.shape[1] / mask.sum(1).clamp_min(1))[:, None, None]
+            return text_loss[:, None, None] + self.config.flow_loss_weight * flow
+        return flow
 
     @torch.no_grad()
     def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
+        actions, _ = self.sample_actions_with_subtask(device, observation, noise=noise, num_steps=num_steps)
+        return actions
+
+    @torch.no_grad()
+    def sample_actions_with_subtask(self, device, observation, noise=None, num_steps=10):
         bsize = observation.state.shape[0]
         if noise is None:
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
@@ -384,6 +468,10 @@ class PI0Pytorch(nn.Module):
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=False)
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
+        subtask = None
+        if self.subtask_length:
+            subtask = self._generate_subtask(prefix_embs, prefix_pad_masks)
+            prefix_embs, prefix_pad_masks = self._execution_prefix(prefix_embs, prefix_pad_masks, observation, subtask)
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
 
@@ -417,7 +505,7 @@ class PI0Pytorch(nn.Module):
             # Euler step - use new tensor assignment instead of in-place operation
             x_t = x_t + dt * v_t
             time += dt
-        return x_t
+        return x_t, subtask
 
     def denoise_step(
         self,

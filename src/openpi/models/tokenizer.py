@@ -10,6 +10,10 @@ from transformers import AutoProcessor
 import openpi.models.utils.fsq_tokenizer as fsq_tokenizer
 import openpi.shared.download as download
 
+# SentencePiece's PaliGemma vocabulary uses PAD=0 and EOS=1.
+PAD_ID = 0
+EOS_ID = 1
+
 
 class PaligemmaTokenizer:
     def __init__(self, max_len: int = 48):
@@ -18,6 +22,48 @@ class PaligemmaTokenizer:
         path = download.maybe_download("gs://big_vision/paligemma_tokenizer.model", gs={"token": "anon"})
         with path.open("rb") as f:
             self._tokenizer = sentencepiece.SentencePieceProcessor(model_proto=f.read())
+
+    def subtask_inputs(self, goal: str, state: np.ndarray | None, budget: int) -> dict:
+        """Left-pad the high-level prompt so its final token predicts the first answer."""
+        sp = self._tokenizer
+        if (sp.pad_id(), sp.eos_id()) != (PAD_ID, EOS_ID):
+            raise ValueError("Unexpected PaliGemma control token IDs.")
+        if not goal.strip():
+            raise ValueError("A nonempty overall instruction is required.")
+        question = sp.encode(f"Task: {goal.strip()}\nSubtask:", add_bos=True)
+        # Negative placeholders name the positions in the generated subtask.
+        template = sp.encode("Task:", add_bos=True) + list(range(-1, -budget - 1, -1))
+        suffix = "\nAction: "
+        if state is not None:
+            bins = np.digitize(state, np.linspace(-1, 1, 257)[:-1]) - 1
+            suffix = ", State: " + " ".join(map(str, bins)) + ";" + suffix
+        template += sp.encode(suffix)
+        if max(len(question), len(template)) > self._max_len:
+            raise ValueError("Goal or action prompt exceeds max_token_len. Increase the configured length.")
+        tokens = np.zeros(self._max_len, np.int32)
+        tokens[-len(question) :] = question
+        return {
+            "tokenized_prompt": tokens,
+            "tokenized_prompt_mask": tokens != PAD_ID,
+            "action_prompt": np.pad(np.asarray(template, np.int32), (0, self._max_len - len(template))),
+        }
+
+    def subtask_target(self, text: str, budget: int) -> np.ndarray:
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Each hierarchical training frame needs a nonempty subtask annotation.")
+        ids = self._tokenizer.encode(" " + text.strip(), add_eos=True)
+        if len(ids) > budget:
+            raise ValueError(f"Subtask annotation needs {len(ids)} tokens, configured budget is {budget}.")
+        return np.pad(np.asarray(ids, np.int32), (0, budget - len(ids)))
+
+    def decode_subtask(self, ids: np.ndarray) -> str:
+        answer = []
+        for token in ids.tolist():
+            if token == EOS_ID:
+                break
+            if token != PAD_ID:
+                answer.append(token)
+        return self._tokenizer.decode(answer).strip()
 
     def tokenize(self, prompt: str, state: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         cleaned_text = prompt.strip().replace("_", " ").replace("\n", " ")
@@ -115,6 +161,13 @@ class FASTTokenizer:
             loss_mask = loss_mask[: self._max_len]
 
         return np.asarray(tokens), np.asarray(token_mask), np.asarray(ar_mask), np.asarray(loss_mask)
+
+    def action_targets(self, actions: np.ndarray) -> np.ndarray:
+        encoded = self._act_tokens_to_paligemma_tokens(self._fast_tokenizer(actions[None])[0])
+        ids = [*encoded.tolist(), EOS_ID]
+        if len(ids) > self._max_len:
+            raise ValueError(f"FAST chunk needs {len(ids)} tokens, configured budget is {self._max_len}.")
+        return np.pad(np.asarray(ids, np.int32), (0, self._max_len - len(ids)))
 
     def extract_actions(self, tokens: np.ndarray, action_horizon: int, action_dim: int) -> np.ndarray:
         # Decode predicted output tokens

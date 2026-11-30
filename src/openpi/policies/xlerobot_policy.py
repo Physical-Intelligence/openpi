@@ -42,6 +42,9 @@ class XLeRobotInputs(transforms.DataTransformFn):
             if actions.ndim != 2 or actions.shape[-1] != len(JOINT_NAMES) or not np.isfinite(actions).all():
                 raise ValueError(f"Invalid XLeRobot action chunk: {actions.shape}")
             result["actions"] = actions.copy()
+        if "actions" in data and "subtask" in data:
+            result["subtask"] = data["subtask"]
+            result["action_loss_mask"] = data["action_loss_mask"]
         if "prompt" in data:
             result["prompt"] = data["prompt"]
         return result

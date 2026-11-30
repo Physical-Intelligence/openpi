@@ -133,6 +133,9 @@ class ModelTransformFactory(GroupFactory):
                         _transforms.TokenizePrompt(
                             _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                             discrete_state_input=model_config.discrete_state_input,
+                            subtask_length=model_config.subtask_length,
+                            fast_action_length=model_config.fast_action_length,
+                            fast_processor_path=model_config.fast_processor_path,
                         ),
                         _transforms.PadStatesAndActions(model_config.action_dim),
                     ],
@@ -283,11 +286,13 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
 class LeRobotXLeRobotDataConfig(DataConfigFactory):
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        hierarchical = getattr(model_config, "subtask_length", 0) > 0
         repack = _transforms.Group(inputs=[_transforms.RepackTransform({
             "images": {name: f"observation.images.{name}" for name in xlerobot_policy.CAMERA_KEYS},
             "state": "observation.state",
             "actions": "action",
             "prompt": "prompt",
+            **({"subtask": "subtask", "action_loss_mask": "action_loss_mask"} if hierarchical else {}),
         })])
         data_transforms = _transforms.Group(
             inputs=[xlerobot_policy.XLeRobotInputs(), _transforms.DeltaActions(xlerobot_policy.ARM_DELTA_MASK)],
@@ -772,6 +777,20 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader(
             str(pathlib.Path(__file__).resolve().parents[3] / "weights/pi05_base/params")
         ),
+        wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="pi05_xlerobot_subtasks",
+        model=pi0_config.Pi0Config(
+            pi05=True, subtask_length=32, fast_action_length=256,
+        ),
+        data=LeRobotXLeRobotDataConfig(repo_id="local/xlerobot_tabletop_stack"),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            str(pathlib.Path(__file__).resolve().parents[3] / "weights/pi05_base/params")
+        ),
+        batch_size=1,
+        num_workers=0,
+        fsdp_devices=1,
         wandb_enabled=False,
     ),
     TrainConfig(

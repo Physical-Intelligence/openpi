@@ -15,6 +15,8 @@ from typing_extensions import override
 
 from openpi import transforms as _transforms
 from openpi.models import model as _model
+from openpi.models.tokenizer import EOS_ID
+from openpi.models.tokenizer import PaligemmaTokenizer
 from openpi.shared import array_typing as at
 from openpi.shared import nnx_utils
 
@@ -55,19 +57,28 @@ class Policy(BasePolicy):
         self._is_pytorch_model = is_pytorch
         self._pytorch_device = pytorch_device
 
+        self._subtask_tokenizer = None
+        sampler = model.sample_actions
+        if getattr(model, "subtask_length", 0):
+            self._subtask_tokenizer = PaligemmaTokenizer()
+            sampler = model.sample_actions_with_subtask
         if self._is_pytorch_model:
             self._model = self._model.to(pytorch_device)
             self._model.eval()
-            self._sample_actions = model.sample_actions
+            self._sample_actions = sampler
         else:
             # JAX model setup
-            self._sample_actions = nnx_utils.module_jit(model.sample_actions)
+            self._sample_actions = nnx_utils.module_jit(sampler)
             self._rng = rng or jax.random.key(0)
 
     @override
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
+        if self._subtask_tokenizer is not None:
+            # Offline replay may pass a whole dataset row. Only observations belong in the policy.
+            for key in ("actions", "subtask", "subtask_tokens", "fast_action_tokens", "action_loss_mask"):
+                inputs.pop(key, None)
         inputs = self._input_transform(inputs)
         if not self._is_pytorch_model:
             # Make a batch and convert to jax.Array.
@@ -89,10 +100,18 @@ class Policy(BasePolicy):
 
         observation = _model.Observation.from_dict(inputs)
         start_time = time.monotonic()
-        outputs = {
-            "state": inputs["state"],
-            "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
-        }
+        prediction = self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs)
+        if self._subtask_tokenizer is not None:
+            actions, ids = prediction
+            ids = ids[0].detach().cpu().numpy() if self._is_pytorch_model else np.asarray(ids[0])
+            if EOS_ID not in ids:
+                raise ValueError("Subtask generation reached its token budget before EOS.")
+            subtask = self._subtask_tokenizer.decode_subtask(ids)
+            if not subtask:
+                raise ValueError("The planner generated an empty subtask; no action chunk was returned.")
+        else:
+            actions = prediction
+        outputs = {"state": inputs["state"], "actions": actions}
         model_time = time.monotonic() - start_time
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...].detach().cpu()), outputs)
@@ -100,6 +119,8 @@ class Policy(BasePolicy):
             outputs = jax.tree.map(lambda x: np.asarray(x[0, ...]), outputs)
 
         outputs = self._output_transform(outputs)
+        if self._subtask_tokenizer is not None:
+            outputs["subtask"] = subtask
         outputs["policy_timing"] = {
             "infer_ms": model_time * 1000,
         }

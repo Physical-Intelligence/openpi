@@ -145,10 +145,20 @@ def create_torch_dataset(
         },
     )
 
+    transforms = []
     if data_config.prompt_from_task:
-        dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
+        transforms.append(_transforms.PromptFromLeRobotTask(dataset_meta.tasks))
 
-    return dataset
+    if getattr(model_config, "subtask_length", 0):
+        from openpi.training.subtasks import SubtaskAnnotations
+
+        annotations = SubtaskAnnotations(dataset_meta.root / "meta/subtasks.jsonl", dataset_meta.episodes, action_horizon)
+        if annotations.excluded:
+            indices = annotations.training_indices(dataset.episode_data_index["from"], len(dataset))
+            dataset = torch.utils.data.Subset(dataset, indices)
+        transforms.append(annotations)
+
+    return TransformedDataset(dataset, transforms) if transforms else dataset
 
 
 def create_rlds_dataset(
