@@ -20,6 +20,7 @@ import openpi.models.tokenizer as _tokenizer
 import openpi.policies.aloha_policy as aloha_policy
 import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
+import openpi.policies.xlerobot_policy as xlerobot_policy
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
@@ -275,6 +276,30 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class LeRobotXLeRobotDataConfig(DataConfigFactory):
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        repack = _transforms.Group(inputs=[_transforms.RepackTransform({
+            "images": {name: f"observation.images.{name}" for name in xlerobot_policy.CAMERA_KEYS},
+            "state": "observation.state",
+            "actions": "action",
+            "prompt": "prompt",
+        })])
+        data_transforms = _transforms.Group(
+            inputs=[xlerobot_policy.XLeRobotInputs(), _transforms.DeltaActions(xlerobot_policy.ARM_DELTA_MASK)],
+            outputs=[_transforms.AbsoluteActions(xlerobot_policy.ARM_DELTA_MASK), xlerobot_policy.XLeRobotOutputs()],
+        )
+        return dataclasses.replace(
+            self.create_base_config(assets_dirs, model_config),
+            repack_transforms=repack,
+            data_transforms=data_transforms,
+            model_transforms=ModelTransformFactory()(model_config),
+            action_sequence_keys=("action",),
+            prompt_from_task=True,
         )
 
 
@@ -739,6 +764,23 @@ _CONFIGS = [
         ).get_freeze_filter(),
         # Turn off EMA for LoRA finetuning.
         ema_decay=None,
+    ),
+    TrainConfig(
+        name="pi05_xlerobot_tabletop_stack",
+        model=pi0_config.Pi0Config(pi05=True),
+        data=LeRobotXLeRobotDataConfig(repo_id="local/xlerobot_tabletop_stack"),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            str(pathlib.Path(__file__).resolve().parents[3] / "weights/pi05_base/params")
+        ),
+        wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="pi05_xlerobot_tabletop_stack_preview",
+        model=pi0_config.Pi0Config(pi05=True),
+        data=LeRobotXLeRobotDataConfig(repo_id="local/xlerobot_tabletop_stack_preview"),
+        batch_size=13,
+        num_workers=0,
+        wandb_enabled=False,
     ),
     TrainConfig(
         name="pi05_libero",
