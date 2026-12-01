@@ -41,3 +41,39 @@ def test_multiple_batch_dimensions():
 
     assert np.allclose(results.mean, expected_mean)
     assert np.allclose(results.std, expected_std)
+
+
+def test_merge_preserves_low_bin_counts_and_quantiles():
+    # The smaller shard has a different range. Most samples occupy its lowest bin.
+    values = np.repeat([0.0, 1.0, 2.0], [30, 2, 128])
+    samples = np.column_stack([values, np.full_like(values, 3.0)])
+    merged = normalize.RunningStats()
+    for shard in np.split(samples, [32]):
+        partial = normalize.RunningStats()
+        partial.update(shard)
+        merged.merge(partial)
+
+    stats = merged.get_statistics()
+    np.testing.assert_allclose(stats.mean, samples.mean(axis=0))
+    np.testing.assert_allclose(stats.std, samples.std(axis=0))
+    np.testing.assert_allclose(stats.q01, [0.0, 3.0], atol=5e-4, rtol=0)
+    np.testing.assert_allclose(stats.q99, [2.0, 3.0], atol=5e-4, rtol=0)
+    for histogram in merged._histograms:  # noqa: SLF001
+        assert histogram.sum() == len(samples)
+
+
+def test_range_growth_preserves_counts_before_and_after_merge():
+    # The first bin contains 30 zeros. Both limits grow over successive updates.
+    values = np.repeat([0.0, 1.0, 2.0, -1.0], [30, 2, 128, 1])
+    data = np.column_stack((values, np.full_like(values, 3.0)))
+    worker = normalize.RunningStats()
+    for batch in np.split(data, [32, 160]):
+        worker.update(batch)
+    total = normalize.RunningStats()
+    total.merge(worker)
+    total.merge(worker)
+    for accumulator, count in ((worker, len(data)), (total, 2 * len(data))):
+        assert all(hist.sum() == count for hist in accumulator._histograms)  # noqa: SLF001
+        stats = accumulator.get_statistics()
+        np.testing.assert_allclose(stats.q01, [0.0, 3.0], atol=7e-4, rtol=0)
+        np.testing.assert_allclose(stats.q99, [2.0, 3.0], atol=7e-4, rtol=0)
