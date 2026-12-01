@@ -85,6 +85,54 @@ class RunningStats:
         q01, q99 = self._compute_quantiles([0.01, 0.99])
         return NormStats(mean=self._mean, std=stddev, q01=q01, q99=q99)
 
+    def merge(self, other: "RunningStats") -> None:
+        """Merge another RunningStats into this one, in place.
+
+        Combines two independently-accumulated stats (e.g. from parallel workers).
+        Mean / mean-of-squares are count-weighted; min/max are elementwise;
+        histograms are redistributed onto shared bin edges spanning the merged
+        range, assigning each source bin by its center.
+        """
+        if other._count == 0:
+            return
+        if self._count == 0:
+            self._count = other._count
+            self._mean = np.copy(other._mean)
+            self._mean_of_squares = np.copy(other._mean_of_squares)
+            self._min = np.copy(other._min)
+            self._max = np.copy(other._max)
+            self._histograms = [np.copy(h) for h in other._histograms]
+            self._bin_edges = [np.copy(e) for e in other._bin_edges]
+            return
+        if self._mean.size != other._mean.size:
+            raise ValueError("Cannot merge RunningStats with different vector lengths.")
+
+        total = self._count + other._count
+        self._mean = (self._mean * self._count + other._mean * other._count) / total
+        self._mean_of_squares = (
+            self._mean_of_squares * self._count + other._mean_of_squares * other._count
+        ) / total
+
+        new_min = np.minimum(self._min, other._min)
+        new_max = np.maximum(self._max, other._max)
+
+        merged_histograms = []
+        merged_edges = []
+        for i in range(self._mean.size):
+            edges = np.linspace(new_min[i] - 1e-10, new_max[i] + 1e-10, self._num_quantile_bins + 1)
+            self_centers = (self._bin_edges[i][:-1] + self._bin_edges[i][1:]) / 2
+            other_centers = (other._bin_edges[i][:-1] + other._bin_edges[i][1:]) / 2
+            h_self, _ = np.histogram(self_centers, bins=edges, weights=self._histograms[i])
+            h_other, _ = np.histogram(other_centers, bins=edges, weights=other._histograms[i])
+            merged_histograms.append(h_self + h_other)
+            merged_edges.append(edges)
+
+        self._min = new_min
+        self._max = new_max
+        self._histograms = merged_histograms
+        self._bin_edges = merged_edges
+        self._count = total
+
     def _adjust_histograms(self):
         """Adjust histograms when min or max changes."""
         for i in range(len(self._histograms)):
@@ -92,7 +140,8 @@ class RunningStats:
             new_edges = np.linspace(self._min[i], self._max[i], self._num_quantile_bins + 1)
 
             # Redistribute the existing histogram counts to the new bins
-            new_hist, _ = np.histogram(old_edges[:-1], bins=new_edges, weights=self._histograms[i])
+            left_edges = np.clip(old_edges[:-1], new_edges[0], new_edges[-1])
+            new_hist, _ = np.histogram(left_edges, bins=new_edges, weights=self._histograms[i])
 
             self._histograms[i] = new_hist
             self._bin_edges[i] = new_edges
