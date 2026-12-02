@@ -76,4 +76,6 @@ To run several environments together, send a list of observations. Each uses the
 results = client.infer_batch([observation_a, observation_b])
 ```
 
+We tested batched inference end to end with the JAX π0.5-LIBERO checkpoint. In π0-FAST, decoding stops early only when every row emits an end-of-sequence token on the same step.
+
 To benchmark a running LIBERO server, run `uv run examples/simple_client/main.py --env LIBERO --batch-size 4`.
