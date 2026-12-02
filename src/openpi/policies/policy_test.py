@@ -1,9 +1,36 @@
+import numpy as np
 from openpi_client import action_chunk_broker
 import pytest
+import torch
 
 from openpi.policies import aloha_policy
+from openpi.policies import policy as _policy
 from openpi.policies import policy_config as _policy_config
 from openpi.training import config as _config
+
+
+def test_batch_preserves_observation_order():
+    batch_sizes = []
+
+    class StateModel(torch.nn.Module):
+        def sample_actions(self, device, observation, *, noise):
+            batch_sizes.append(observation.state.shape[0])
+            return observation.state[:, None, :] + noise
+
+    def prepare(obs):
+        value = obs.pop("value")
+        return {"image": {}, "image_mask": {}, "state": np.array([value], dtype=np.float32)}
+
+    policy = _policy.Policy(StateModel(), is_pytorch=True, transforms=[prepare])
+    observations = [{"value": 4}, {"value": 9}]
+    noise = np.array([[[1]], [[3]]], dtype=np.float32)
+    results = policy.infer_batch(observations, noise=noise)
+    assert batch_sizes == [2]
+    np.testing.assert_array_equal([r["actions"] for r in results], [[[5]], [[12]]])
+    np.testing.assert_array_equal(policy.infer(observations[0], noise=noise[0])["actions"], results[0]["actions"])
+    assert observations == [{"value": 4}, {"value": 9}]
+    with pytest.raises(ValueError, match="at least one observation"):
+        policy.infer_batch([])
 
 
 @pytest.mark.manual
