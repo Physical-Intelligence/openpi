@@ -1,3 +1,5 @@
+from unittest import mock
+
 import numpy as np
 from openpi_client import action_chunk_broker
 import pytest
@@ -31,6 +33,16 @@ def test_batch_preserves_observation_order():
     assert observations == [{"value": 4}, {"value": 9}]
     with pytest.raises(ValueError, match="at least one observation"):
         policy.infer_batch([])
+
+
+def test_batch_rejects_mixed_image_dtypes():
+    policy = _policy.Policy(mock.Mock(), is_pytorch=True)
+    image = np.full((2, 2, 3), 255, dtype=np.uint8)
+    obs = {"image": {"front": image}, "image_mask": {"front": True}, "state": np.zeros(1, dtype=np.float32)}
+    normalized = {**obs, "image": {"front": np.ones_like(image, dtype=np.float32)}}
+
+    with pytest.raises(ValueError, match="dtype.*front"):
+        policy.infer_batch([obs, normalized])
 
 
 @pytest.mark.manual

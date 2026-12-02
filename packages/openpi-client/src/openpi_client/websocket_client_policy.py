@@ -50,6 +50,8 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
     @override
     def infer_batch(self, observations: List[Dict]) -> List[Dict]:
         """Send one batch. Timing fields in each result refer to the whole request."""
+        if not isinstance(observations, list) or not all(isinstance(obs, dict) for obs in observations):
+            raise TypeError("Expected a list of observation dictionaries")
         if not observations:
             raise ValueError("Expected at least one observation")
         return self._request(observations)

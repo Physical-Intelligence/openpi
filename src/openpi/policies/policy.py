@@ -80,6 +80,11 @@ class Policy(BasePolicy):
 
         # Transforms operate on individual examples and may modify the input dictionary.
         examples = [self._input_transform(jax.tree.map(lambda x: x, obs)) for obs in observations]
+        # Observation.from_dict uses the image dtype to decide whether to scale pixels.
+        for camera in examples[0]["image"]:
+            if len({np.asarray(example["image"][camera]).dtype for example in examples}) > 1:
+                raise ValueError(f"Image dtype must match across observations for camera {camera!r}")
+
         inputs = jax.tree.map(lambda *xs: np.stack(xs), *examples)
         if not self._is_pytorch_model:
             inputs = jax.tree.map(jnp.asarray, inputs)
