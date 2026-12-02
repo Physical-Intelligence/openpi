@@ -39,6 +39,8 @@ class Args:
     timing_file: pathlib.Path | None = None
     # Environment to run the policy in.
     env: EnvMode = EnvMode.ALOHA_SIM
+    # Number of independent observations per WebSocket request.
+    batch_size: int = 1
 
 
 class TimingRecorder:
@@ -115,6 +117,8 @@ class TimingRecorder:
 
 
 def main(args: Args) -> None:
+    if args.batch_size < 1:
+        raise ValueError("batch_size must be positive")
     obs_fn = {
         EnvMode.ALOHA: _random_observation_aloha,
         EnvMode.ALOHA_SIM: _random_observation_aloha,
@@ -129,15 +133,22 @@ def main(args: Args) -> None:
     )
     logger.info(f"Server metadata: {policy.get_server_metadata()}")
 
+    def infer(observations: list[dict]) -> dict:
+        if args.batch_size == 1:
+            return policy.infer(observations[0])
+        # All results in a batch carry timing for the same request.
+        return policy.infer_batch(observations)[0]
+
     # Send a few observations to make sure the model is loaded.
     for _ in range(2):
-        policy.infer(obs_fn())
+        infer([obs_fn() for _ in range(args.batch_size)])
 
     timing_recorder = TimingRecorder()
 
     for _ in tqdm.trange(args.num_steps, desc="Running policy"):
+        observations = [obs_fn() for _ in range(args.batch_size)]
         inference_start = time.time()
-        action = policy.infer(obs_fn())
+        action = infer(observations)
         timing_recorder.record("client_infer_ms", 1000 * (time.time() - inference_start))
         for key, value in action.get("server_timing", {}).items():
             timing_recorder.record(f"server_{key}", value)
@@ -145,6 +156,9 @@ def main(args: Args) -> None:
             timing_recorder.record(f"policy_{key}", value)
 
     timing_recorder.print_all_stats()
+    if args.num_steps > 0:
+        mean_ms = timing_recorder.get_stats("client_infer_ms")["mean"]
+        print(f"Throughput (batch size {args.batch_size}): {1000 * args.batch_size / mean_ms:.2f} observations/s")
 
     if args.timing_file is not None:
         timing_recorder.write_parquet(args.timing_file)

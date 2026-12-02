@@ -1,6 +1,6 @@
 import logging
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from typing_extensions import override
 import websockets.sync.client
@@ -45,7 +45,19 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
 
     @override
     def infer(self, obs: Dict) -> Dict:  # noqa: UP006
-        data = self._packer.pack(obs)
+        return self._request(obs)
+
+    @override
+    def infer_batch(self, observations: List[Dict]) -> List[Dict]:
+        """Send one batch. Timing fields in each result refer to the whole request."""
+        if not isinstance(observations, list) or not all(isinstance(obs, dict) for obs in observations):
+            raise TypeError("Expected a list of observation dictionaries")
+        if not observations:
+            raise ValueError("Expected at least one observation")
+        return self._request(observations)
+
+    def _request(self, payload):
+        data = self._packer.pack(payload)
         self._ws.send(data)
         response = self._ws.recv()
         if isinstance(response, str):

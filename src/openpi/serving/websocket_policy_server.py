@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 class WebsocketPolicyServer:
     """Serves a policy using the websocket protocol. See websocket_client_policy.py for a client implementation.
 
-    Currently only implements the `load` and `infer` methods.
+    A request contains one observation or a list of observations for batched inference.
     """
 
     def __init__(
@@ -58,17 +58,18 @@ class WebsocketPolicyServer:
                 obs = msgpack_numpy.unpackb(await websocket.recv())
 
                 infer_time = time.monotonic()
-                action = self._policy.infer(obs)
+                is_batch = isinstance(obs, list)
+                results = self._policy.infer_batch(obs) if is_batch else [self._policy.infer(obs)]
                 infer_time = time.monotonic() - infer_time
 
-                action["server_timing"] = {
-                    "infer_ms": infer_time * 1000,
-                }
+                server_timing = {"infer_ms": infer_time * 1000}
                 if prev_total_time is not None:
                     # We can only record the last total time since we also want to include the send time.
-                    action["server_timing"]["prev_total_ms"] = prev_total_time * 1000
+                    server_timing["prev_total_ms"] = prev_total_time * 1000
+                for result in results:
+                    result["server_timing"] = server_timing
 
-                await websocket.send(packer.pack(action))
+                await websocket.send(packer.pack(results if is_batch else results[0]))
                 prev_total_time = time.monotonic() - start_time
 
             except websockets.ConnectionClosed:
