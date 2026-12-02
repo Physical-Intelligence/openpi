@@ -107,7 +107,7 @@ class Policy(BasePolicy):
             "state": inputs["state"],
             "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
         }
-        model_ms = (time.monotonic() - start_time) * 1000
+        model_time = time.monotonic() - start_time
         if self._is_pytorch_model:
             outputs = jax.tree.map(lambda x: x.detach().cpu().numpy(), outputs)
         else:
@@ -116,7 +116,7 @@ class Policy(BasePolicy):
         results = []
         for i in range(len(observations)):
             result = self._output_transform({key: value[i] for key, value in outputs.items()})
-            result["policy_timing"] = {"infer_ms": model_ms}
+            result["policy_timing"] = {"infer_ms": model_time * 1000}
             results.append(result)
         return results
 
