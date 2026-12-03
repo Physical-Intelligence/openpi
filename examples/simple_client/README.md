@@ -57,3 +57,7 @@ Use the same `--stagger-ms`, `--deadline-ms`, and `--period-ms` in both runs.
 Use `--output timing.json` to save ready, send, and reply timestamps. Set a pair
 period long enough for both requests to finish, including the observation
 offset. The offered load is the scheduled number of observations per second.
+If a pair runs past its period, the replay stops after that pair, prints the
+results measured so far, and exits with an error. When using `--output`, the JSON
+includes the measured rows and the one-based `spill_pair` number (`null` on
+a complete run).

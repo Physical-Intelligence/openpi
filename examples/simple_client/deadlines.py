@@ -6,6 +6,7 @@ from contextlib import ExitStack
 import json
 import math
 from pathlib import Path
+from statistics import median
 import time
 
 import numpy as np
@@ -94,7 +95,7 @@ def summarize(rows, deadline):
     latencies = sorted((row["received"] - row["ready"]) * 1000 for row in rows)
     return {
         "count": len(latencies),
-        "p50_ms": round(latencies[math.ceil(0.50 * len(latencies)) - 1], 2),
+        "p50_ms": round(median(latencies), 2),
         "p95_ms": round(latencies[math.ceil(0.95 * len(latencies)) - 1], 2),
         "on_time": sum(not missed_deadline(row["received"], row["ready"] + deadline) for row in rows),
     }
@@ -141,12 +142,14 @@ def replay(args):
                 future.result()
         start = time.monotonic() + 0.05
         rows = []
+        spill_pair = None
         for pair in range(args.pairs):
             pair_start = start + pair * period
             for future in submit_pair(pair_start):
                 rows.extend(future.result())
             if max(row["received"] for row in rows[-2:]) > pair_start + period:
-                raise RuntimeError("A pair spilled into the next period. Increase --period-ms.")
+                spill_pair = pair + 1
+                break
 
     for row in rows:
         row["queue_ms"] = round((row["sent"] - row["ready"]) * 1000, 3)
@@ -169,6 +172,9 @@ def replay(args):
                     "stagger_ms": args.stagger_ms,
                     "period_ms": args.period_ms,
                     "warmup_pairs": args.warmup,
+                    "requested_pairs": args.pairs,
+                    "completed_pairs": len(rows) // 2,
+                    "spill_pair": spill_pair,
                     "offered_observations_per_s": 2 / period,
                     "scripted": args.scripted,
                     "streams": streams,
@@ -178,6 +184,11 @@ def replay(args):
             )
             + "\n",
             encoding="utf-8",
+        )
+    if spill_pair is not None:
+        raise SystemExit(
+            f"Pair {spill_pair} of {args.pairs} spilled into the next period. "
+            "The results cover only the pairs measured so far. Increase --period-ms."
         )
 
 
