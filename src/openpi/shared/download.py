@@ -108,10 +108,11 @@ def maybe_download(url: str, *, force_download: bool = False, **kwargs) -> pathl
 def _download_gsutil(url: str, local_path: pathlib.Path, **kwargs) -> None:
     """Download a file or directory from GCS using gsutil if available, otherwise fall back to gcsfs."""
     if shutil.which("gsutil") is None:
-        logger.warning(
-            "gsutil not found, falling back to gcsfs. This may fail if GCP credentials are not configured correctly."
-        )
-        _download_fsspec(url, local_path, **kwargs)
+        logger.info("gsutil not found, falling back to anonymous gcsfs access.")
+        # openpi-assets is public, so don't depend on the default GCP credentials. They may exist but be unusable
+        # (e.g. expired application default credentials or a VM service account), which makes gcsfs fail.
+        gs_kwargs = {"token": "anon", **kwargs.pop("gs", {})}
+        _download_fsspec(url, local_path, gs=gs_kwargs, **kwargs)
         return
     local_path.mkdir(parents=True, exist_ok=True)
     subprocess.run(
