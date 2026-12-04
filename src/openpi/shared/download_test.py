@@ -1,3 +1,4 @@
+import json
 import pathlib
 
 import pytest
@@ -42,6 +43,20 @@ def test_download_gs():
 
     new_local_path = download.maybe_download(remote_path)
     assert new_local_path == local_path
+
+
+def test_download_gs_without_gsutil_ignores_default_credentials(tmp_path: pathlib.Path, monkeypatch):
+    # Without gsutil, openpi-assets must still download when the default GCP credentials are present but unusable.
+    credentials = tmp_path / "credentials.json"
+    credentials.write_text(
+        json.dumps({"type": "authorized_user", "client_id": "x", "client_secret": "x", "refresh_token": "x"})
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(credentials))
+    monkeypatch.setenv("OPENPI_DATA_HOME", str(tmp_path / "cache"))
+    monkeypatch.setattr(download.shutil, "which", lambda _: None)
+
+    local_path = download.maybe_download("gs://openpi-assets/testdata/random/random_512kb.bin")
+    assert local_path.is_file()
 
 
 def test_download_fsspec():
