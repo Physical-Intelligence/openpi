@@ -1,4 +1,4 @@
-"""Convert RoboTwin Panthera single-arm HDF5 episodes to LeRobot format."""
+"""Convert RoboTwin Panthera single-arm (7-DoF) or bimanual (14-DoF) HDF5 episodes to LeRobot format."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +11,22 @@ import cv2
 import h5py
 import numpy as np
 
-CAMERAS = {"image": "head_camera", "wrist_image": "wrist_camera"}
+ARM_SPECS = {
+    "single": {
+        "dof": 7,
+        "robot_type": "panthera-6dof",
+        "cameras": {"image": "head_camera", "wrist_image": "wrist_camera"},
+    },
+    "bimanual": {
+        "dof": 14,
+        "robot_type": "panthera-6dof-bimanual",
+        "cameras": {
+            "image": "head_camera",
+            "left_wrist_image": "left_camera",
+            "right_wrist_image": "right_camera",
+        },
+    },
+}
 
 
 def decode_image(values, index):
@@ -31,13 +46,26 @@ def load_instruction(root: Path, episode: int) -> str:
     return seen[0]
 
 
-def load_episode(path: Path):
+def resolve_arm_mode(path: Path, arm_mode: str) -> str:
+    if arm_mode != "auto":
+        return arm_mode
+    with h5py.File(path, "r") as h5:
+        dim = h5["joint_action/vector"].shape[1]
+    for mode, spec in ARM_SPECS.items():
+        if spec["dof"] == dim:
+            return mode
+    raise ValueError(f"{path}: unsupported joint_action/vector dim={dim}, expected 7 or 14")
+
+
+def load_episode(path: Path, arm_mode: str):
+    spec = ARM_SPECS[arm_mode]
+    dof = spec["dof"]
     with h5py.File(path, "r") as h5:
         state = np.asarray(h5["joint_action/vector"], dtype=np.float32)
-        if state.ndim != 2 or state.shape[1] != 7 or len(state) < 2 or not np.isfinite(state).all():
-            raise ValueError(f"{path}: expected finite [T>=2,7] state")
+        if state.ndim != 2 or state.shape[1] != dof or len(state) < 2 or not np.isfinite(state).all():
+            raise ValueError(f"{path}: expected finite [T>=2,{dof}] state")
         images = {}
-        for output_key, source_key in CAMERAS.items():
+        for output_key, source_key in spec["cameras"].items():
             values = h5[f"observation/{source_key}/rgb"]
             if len(values) != len(state):
                 raise ValueError(f"{path}: image/state length mismatch for {output_key}")
@@ -47,36 +75,43 @@ def load_episode(path: Path):
 
 
 class Writer:
-    def __init__(self, output_root: Path, repo_id: str, first_path: Path, fps: int):
+    def __init__(self, output_root: Path, repo_id: str, first_path: Path, fps: int, arm_mode: str):
         old_home = os.environ.get("HF_LEROBOT_HOME")
         os.environ["HF_LEROBOT_HOME"] = str(output_root)
         from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
         self._old_home = old_home
-        self._module = __import__("lerobot.datasets.lerobot_dataset", fromlist=["*"])
-        state, action, images = load_episode(first_path)
-        h, w = images["image"][0].shape[:2]
-        hw, ww = images["wrist_image"][0].shape[:2]
+        self._arm_mode = arm_mode
+        spec = ARM_SPECS[arm_mode]
+        dof = spec["dof"]
+        _, _, images = load_episode(first_path, arm_mode)
+        features = {
+            key: {
+                "dtype": "image",
+                "shape": (3, *frames[0].shape[:2]),
+                "names": ["channels", "height", "width"],
+            }
+            for key, frames in images.items()
+        }
+        features["state"] = {"dtype": "float32", "shape": (dof,), "names": ["state"]}
+        features["actions"] = {"dtype": "float32", "shape": (dof,), "names": ["actions"]}
         self.dataset = LeRobotDataset.create(
             repo_id=repo_id,
             root=output_root / repo_id,
             fps=fps,
-            robot_type="panthera-6dof",
-            features={
-                "image": {"dtype": "image", "shape": (3, h, w), "names": ["channels", "height", "width"]},
-                "wrist_image": {"dtype": "image", "shape": (3, hw, ww), "names": ["channels", "height", "width"]},
-                "state": {"dtype": "float32", "shape": (7,), "names": ["state"]},
-                "actions": {"dtype": "float32", "shape": (7,), "names": ["actions"]},
-            },
+            robot_type=spec["robot_type"],
+            features=features,
             use_videos=False,
         )
 
     def add_episode(self, path: Path, instruction: str):
-        states, actions, images = load_episode(path)
-        for state, action, image, wrist in zip(states, actions, images["image"], images["wrist_image"]):
-            self.dataset.add_frame({
-                "image": image, "wrist_image": wrist,
-                "state": state, "actions": action,
-            }, task=instruction)
+        states, actions, images = load_episode(path, self._arm_mode)
+        camera_keys = list(images.keys())
+        for i in range(len(states)):
+            frame = {key: images[key][i] for key in camera_keys}
+            frame["state"] = states[i]
+            frame["actions"] = actions[i]
+            self.dataset.add_frame(frame, task=instruction)
         self.dataset.save_episode()
 
     def close(self):
@@ -86,20 +121,21 @@ class Writer:
             os.environ["HF_LEROBOT_HOME"] = self._old_home
 
 
-def convert(input_root: Path, output_root: Path, repo_id: str, fps: int, limit: int | None):
+def convert(input_root: Path, output_root: Path, repo_id: str, fps: int, limit: int | None, arm_mode: str):
     files = sorted((input_root / "data").glob("episode*.hdf5"), key=lambda p: int(p.stem[7:]))
     if limit is not None:
         files = files[:limit]
     if not files:
-        raise ValueError(f"No episode files under {input_root / 'data'}")
+        raise ValueError(f"No episode files under {input_root / data}")
+    resolved_mode = resolve_arm_mode(files[0], arm_mode)
     target = output_root / repo_id
     if target.exists():
         shutil.rmtree(target)
-    writer = Writer(output_root, repo_id, files[0], fps)
+    writer = Writer(output_root, repo_id, files[0], fps, resolved_mode)
     try:
         for i, path in enumerate(files):
             writer.add_episode(path, load_instruction(input_root, int(path.stem[7:])))
-            print(f"converted episode {i + 1}/{len(files)}: {path.name}", flush=True)
+            print(f"converted episode {i + 1}/{len(files)} ({resolved_mode}): {path.name}", flush=True)
     finally:
         writer.close()
 
@@ -108,8 +144,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--input-root", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, required=True)
-    parser.add_argument("--repo-id", default="robotwin_fruit_panthera")
+    parser.add_argument("--repo-id", default="robotwin_panthera")
     parser.add_argument("--fps", type=int, default=30)
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--arm-mode", choices=["auto", "single", "bimanual"], default="auto")
     args = parser.parse_args()
-    convert(args.input_root, args.output_root, args.repo_id, args.fps, args.limit)
+    convert(args.input_root, args.output_root, args.repo_id, args.fps, args.limit, args.arm_mode)

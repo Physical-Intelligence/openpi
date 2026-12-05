@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import dataclasses
 import difflib
 import logging
+import os
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
 
@@ -358,22 +359,44 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
 
 @dataclasses.dataclass(frozen=True)
 class LeRobotPantheraDataConfig(DataConfigFactory):
-    """LeRobot mapping for RoboTwin Panthera single-arm data."""
+    """LeRobot mapping for RoboTwin Panthera single-arm (7-DoF) and bimanual (14-DoF) data."""
+
+    bimanual: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
-        repack = _transforms.Group(inputs=[_transforms.RepackTransform({
-            "image": "image",
-            "wrist_image": "wrist_image",
-            "state": "state",
-            "actions": "actions",
-            "prompt": "prompt",
-        })])
-        delta_mask = _transforms.make_bool_mask(6, -1)
+        if self.bimanual:
+            repack_map = {
+                "image": "image",
+                "left_wrist_image": "left_wrist_image",
+                "right_wrist_image": "right_wrist_image",
+                "state": "state",
+                "actions": "actions",
+                "prompt": "prompt",
+            }
+            delta_mask = _transforms.make_bool_mask(6, -1, 6, -1)
+            action_dim = 14
+        else:
+            repack_map = {
+                "image": "image",
+                "wrist_image": "wrist_image",
+                "state": "state",
+                "actions": "actions",
+                "prompt": "prompt",
+            }
+            delta_mask = _transforms.make_bool_mask(6, -1)
+            action_dim = 7
+
+        repack = _transforms.Group(inputs=[_transforms.RepackTransform(repack_map)])
         data_transforms = _transforms.Group(
-            inputs=[panthera_policy.PantheraInputs(model_config.model_type),
-                    _transforms.DeltaActions(delta_mask)],
-            outputs=[_transforms.AbsoluteActions(delta_mask), panthera_policy.PantheraOutputs()],
+            inputs=[
+                panthera_policy.PantheraInputs(model_config.model_type, bimanual=self.bimanual),
+                _transforms.DeltaActions(delta_mask),
+            ],
+            outputs=[
+                _transforms.AbsoluteActions(delta_mask),
+                panthera_policy.PantheraOutputs(action_dim=action_dim),
+            ],
         )
         return dataclasses.replace(
             self.create_base_config(assets_dirs, model_config),
@@ -768,6 +791,87 @@ _CONFIGS = [
         # Turn off EMA for LoRA finetuning.
         ema_decay=None,
     ),
+    # Panthera configs read OPENPI_DATASET_REPO so new datasets work without editing config.py.
+    TrainConfig(
+        name="pi05_panthera_single_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_dim=32, action_horizon=50, discrete_state_input=True,
+            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotPantheraDataConfig(
+            repo_id=os.environ.get("OPENPI_DATASET_REPO", "robotwin_panthera_single"),
+            bimanual=False,
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500, peak_lr=5e-5, decay_steps=20_000, decay_lr=5e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        batch_size=24, num_workers=0, num_train_steps=30_000,
+        log_interval=100, save_interval=5000, keep_period=15_000,
+        ema_decay=None, fsdp_devices=4, wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="pi05_panthera_single",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=32, action_horizon=16, discrete_state_input=True),
+        data=LeRobotPantheraDataConfig(
+            repo_id=os.environ.get("OPENPI_DATASET_REPO", "robotwin_panthera_single"),
+            bimanual=False,
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        batch_size=32,
+        num_train_steps=30_000,
+        save_interval=1_000,
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+    ),
+    TrainConfig(
+        name="pi05_panthera_bimanual_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True, action_dim=32, action_horizon=50, discrete_state_input=True,
+            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora",
+        ),
+        data=LeRobotPantheraDataConfig(
+            repo_id=os.environ.get("OPENPI_DATASET_REPO", "robotwin_panthera_bimanual"),
+            bimanual=True,
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+        freeze_filter=pi0_config.Pi0Config(
+            pi05=True, paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora",
+        ).get_freeze_filter(),
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500, peak_lr=5e-5, decay_steps=20_000, decay_lr=5e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        batch_size=24, num_workers=0, num_train_steps=30_000,
+        log_interval=100, save_interval=5000, keep_period=15_000,
+        ema_decay=None, fsdp_devices=4, wandb_enabled=False,
+    ),
+    TrainConfig(
+        name="pi05_panthera_bimanual",
+        model=pi0_config.Pi0Config(pi05=True, action_dim=32, action_horizon=16, discrete_state_input=True),
+        data=LeRobotPantheraDataConfig(
+            repo_id=os.environ.get("OPENPI_DATASET_REPO", "robotwin_panthera_bimanual"),
+            bimanual=True,
+            base_config=DataConfig(prompt_from_task=True),
+        ),
+        batch_size=32,
+        num_train_steps=30_000,
+        save_interval=1_000,
+        weight_loader=weight_loaders.CheckpointWeightLoader(
+            "gs://openpi-assets/checkpoints/pi05_base/params"
+        ),
+    ),
     TrainConfig(
         name="pi05_robotwin_fruit_lora",
         model=pi0_config.Pi0Config(
@@ -775,7 +879,9 @@ _CONFIGS = [
             paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora",
         ),
         data=LeRobotPantheraDataConfig(
-            repo_id="robotwin_fruit_panthera", base_config=DataConfig(prompt_from_task=True),
+            repo_id=os.environ.get("OPENPI_DATASET_REPO", "robotwin_fruit_panthera"),
+            bimanual=False,
+            base_config=DataConfig(prompt_from_task=True),
         ),
         weight_loader=weight_loaders.CheckpointWeightLoader(
             "gs://openpi-assets/checkpoints/pi05_base/params"
@@ -795,7 +901,8 @@ _CONFIGS = [
         name="pi05_robotwin_fruit",
         model=pi0_config.Pi0Config(pi05=True, action_dim=32, action_horizon=16, discrete_state_input=True),
         data=LeRobotPantheraDataConfig(
-            repo_id="robotwin_fruit_panthera",
+            repo_id=os.environ.get("OPENPI_DATASET_REPO", "robotwin_fruit_panthera"),
+            bimanual=False,
             base_config=DataConfig(prompt_from_task=True),
         ),
         batch_size=32,
