@@ -16,7 +16,7 @@ def resize_with_pad(images: np.ndarray, height: int, width: int, method=Image.BI
     """Replicates tf.image.resize_with_pad for multiple images using PIL. Resizes a batch of images to a target height.
 
     Args:
-        images: A batch of images in [..., height, width, channel] format.
+        images: A batch of images in [..., height, width, channel] format, including single-channel images.
         height: The target height of the image.
         width: The target width of the image.
         method: The interpolation method to use. Default is bilinear.
@@ -31,8 +31,11 @@ def resize_with_pad(images: np.ndarray, height: int, width: int, method=Image.BI
     original_shape = images.shape
 
     images = images.reshape(-1, *original_shape[-3:])
+    if original_shape[-1] == 1:
+        # Pillow expects a 2D array for a single-channel image.
+        images = images[..., 0]
     resized = np.stack([_resize_with_pad_pil(Image.fromarray(im), height, width, method=method) for im in images])
-    return resized.reshape(*original_shape[:-3], *resized.shape[-3:])
+    return resized.reshape(*original_shape[:-3], height, width, original_shape[-1])
 
 
 def _resize_with_pad_pil(image: Image.Image, height: int, width: int, method: int) -> Image.Image:

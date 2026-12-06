@@ -35,3 +35,16 @@ def test_resize_with_pad_shapes():
     resized_images = image_tools.resize_with_pad(images, height, width)
     assert resized_images.shape == (1, height, width, 3)
     assert np.all(resized_images == 0)
+
+
+def test_resize_with_pad_preserves_grayscale_channel():
+    image = np.full((2, 4, 1), 127, dtype=np.uint8)
+    expected = np.zeros((8, 8, 1), dtype=np.uint8)
+    expected[2:6, :, :] = 127
+
+    # Exercise an unbatched image and an image batch with multiple leading dimensions.
+    np.testing.assert_array_equal(image_tools.resize_with_pad(image, 8, 8), expected)
+    images = np.broadcast_to(image, (2, 3, *image.shape))
+    np.testing.assert_array_equal(
+        image_tools.resize_with_pad(images, 8, 8), np.broadcast_to(expected, (2, 3, *expected.shape))
+    )
