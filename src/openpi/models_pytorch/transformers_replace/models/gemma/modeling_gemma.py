@@ -87,7 +87,7 @@ class GemmaRMSNorm(nn.Module):
         #self.dense.to(dtype=torch.bfloat16).to(dtype=torch.float32)
         modulation = self.dense(cond)
         # Reshape modulation to broadcast properly: [batch, 1, features] for [batch, seq, features]
-        if len(x.shape) == 3:  # [batch, seq, features]
+        if x.ndim == 3 and modulation.ndim == 2:  # Broadcast only scalar-time conditioning.
             modulation = modulation.unsqueeze(1)
         
         scale, shift, gate = torch.chunk(modulation, 3, dim=-1)

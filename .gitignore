@@ -2,7 +2,31 @@
 assets/
 checkpoints/
 data/
+!/scripts/data/
 wandb/
+/work/
+/activate_openpi.sh
+/logs/
+/outputs/
+/tmp/
+
+# Local caches, OS artifacts, and backup files
+.ruff_cache/
+.DS_Store
+._*
+uv.lock.*
+*.orig
+*.bak
+
+# Large model weights, datasets, and recordings
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.parquet
+*.mp4
+*.mcap
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

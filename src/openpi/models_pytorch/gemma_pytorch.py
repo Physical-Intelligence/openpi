@@ -127,14 +127,22 @@ class PaliGemmaWithExpertModel(nn.Module):
             num_layers = self.paligemma.config.text_config.num_hidden_layers
 
             # Check if gradient checkpointing is enabled for any of the models
+            gc_explicitly_disabled = bool(getattr(self, "gradient_checkpointing_disabled", False))
             use_gradient_checkpointing = (
-                hasattr(self.gemma_expert.model, "gradient_checkpointing")
-                and self.gemma_expert.model.gradient_checkpointing
-                and self.training
-            ) or (hasattr(self, "gradient_checkpointing") and self.gradient_checkpointing and self.training)
+                not gc_explicitly_disabled
+                and (
+                    (
+                        hasattr(self.gemma_expert.model, "gradient_checkpointing")
+                        and self.gemma_expert.model.gradient_checkpointing
+                        and self.training
+                    )
+                    or (hasattr(self, "gradient_checkpointing") and self.gradient_checkpointing and self.training)
+                )
+            )
 
-            # Force enable gradient checkpointing if we're in training mode and the model supports it
-            if self.training and hasattr(self.gemma_expert.model, "gradient_checkpointing"):
+            # Force enable gradient checkpointing if we're in training mode and the model supports it,
+            # unless gradient checkpointing was explicitly disabled (e.g. pytorch_gc_mode="off").
+            if not gc_explicitly_disabled and self.training and hasattr(self.gemma_expert.model, "gradient_checkpointing"):
                 if not self.gemma_expert.model.gradient_checkpointing:
                     print("Forcing gradient checkpointing to be enabled for Gemma expert model")
                     self.gemma_expert.model.gradient_checkpointing = True
@@ -237,8 +245,9 @@ class PaliGemmaWithExpertModel(nn.Module):
                 return outputs_embeds
 
             # Process all layers with gradient checkpointing if enabled
+            gc_stride = max(1, int(getattr(self, "gradient_checkpointing_stride", 1)))
             for layer_idx in range(num_layers):
-                if use_gradient_checkpointing:
+                if use_gradient_checkpointing and (layer_idx % gc_stride == 0):
                     inputs_embeds = torch.utils.checkpoint.checkpoint(
                         compute_layer_complete,
                         layer_idx,

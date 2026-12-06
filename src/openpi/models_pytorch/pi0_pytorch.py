@@ -8,7 +8,9 @@ import torch.nn.functional as F  # noqa: N812
 
 import openpi.models.gemma as _gemma
 from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
+import openpi.models_pytorch.lora as _lora
 import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
+import openpi.models_pytorch.rtc as _rtc
 
 
 def get_safe_dtype(target_dtype, device_type):
@@ -29,8 +31,8 @@ def create_sinusoidal_pos_embedding(
     if dimension % 2 != 0:
         raise ValueError(f"dimension ({dimension}) must be divisible by 2")
 
-    if time.ndim != 1:
-        raise ValueError("The time tensor is expected to be of shape `(batch_size, )`.")
+    if time.ndim not in (1, 2):
+        raise ValueError("Expected time shape (batch_size,) or (batch_size, action_horizon)")
 
     dtype = get_safe_dtype(torch.float64, device.type)
     fraction = torch.linspace(0.0, 1.0, dimension // 2, dtype=dtype, device=device)
@@ -38,8 +40,8 @@ def create_sinusoidal_pos_embedding(
 
     # Compute the outer product
     scaling_factor = 1.0 / period * 2 * math.pi
-    sin_input = scaling_factor[None, :] * time[:, None]
-    return torch.cat([torch.sin(sin_input), torch.cos(sin_input)], dim=1)
+    sin_input = scaling_factor * time[..., None]
+    return torch.cat([torch.sin(sin_input), torch.cos(sin_input)], dim=-1)
 
 
 def sample_beta(alpha, beta, bsize, device):
@@ -86,6 +88,8 @@ class PI0Pytorch(nn.Module):
         super().__init__()
         self.config = config
         self.pi05 = config.pi05
+        if config.pytorch_rtc_config is not None:
+            logging.info("Enabled training-time RTC: %s", config.pytorch_rtc_config)
 
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
@@ -124,9 +128,15 @@ class PI0Pytorch(nn.Module):
         except ImportError:
             raise ValueError(msg) from None
 
+        self.lora_modules = []
+        if config.pytorch_lora_rank:
+            self.lora_modules = _lora.configure_lora(self, config.pytorch_lora_rank, config.pytorch_lora_alpha)
+            logging.info("Enabled PyTorch LoRA on %d language/action-expert projections", len(self.lora_modules))
+
     def gradient_checkpointing_enable(self):
         """Enable gradient checkpointing for memory optimization."""
         self.gradient_checkpointing_enabled = True
+        self.paligemma_with_expert.gradient_checkpointing_disabled = False
         self.paligemma_with_expert.paligemma.language_model.gradient_checkpointing = True
         self.paligemma_with_expert.paligemma.vision_tower.gradient_checkpointing = True
         self.paligemma_with_expert.gemma_expert.model.gradient_checkpointing = True
@@ -136,6 +146,7 @@ class PI0Pytorch(nn.Module):
     def gradient_checkpointing_disable(self):
         """Disable gradient checkpointing."""
         self.gradient_checkpointing_enabled = False
+        self.paligemma_with_expert.gradient_checkpointing_disabled = True
         self.paligemma_with_expert.paligemma.language_model.gradient_checkpointing = False
         self.paligemma_with_expert.paligemma.vision_tower.gradient_checkpointing = False
         self.paligemma_with_expert.gemma_expert.model.gradient_checkpointing = False
@@ -161,7 +172,9 @@ class PI0Pytorch(nn.Module):
 
     def _preprocess_observation(self, observation, *, train=True):
         """Helper method to preprocess observation."""
-        observation = _preprocessing.preprocess_observation_pytorch(observation, train=train)
+        observation = _preprocessing.preprocess_observation_pytorch(
+            observation, train=train and self.config.pytorch_image_augmentation
+        )
         return (
             list(observation.images.values()),
             list(observation.image_masks.values()),
@@ -274,7 +287,8 @@ class PI0Pytorch(nn.Module):
         action_emb = self._apply_checkpoint(action_proj_func, noisy_actions)
 
         if not self.pi05:
-            time_emb = time_emb[:, None, :].expand_as(action_emb)
+            if time_emb.ndim == 2:
+                time_emb = time_emb[:, None, :].expand_as(action_emb)
             action_time_emb = torch.cat([action_emb, time_emb], dim=2)
 
             # Apply MLP layers
@@ -314,8 +328,11 @@ class PI0Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks, adarms_cond
 
-    def forward(self, observation, actions, noise=None, time=None) -> Tensor:
-        """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
+    def forward(self, observation, actions, noise=None, time=None, *, rtc_delays=None) -> Tensor:
+        """Return [B, H, A] loss; with RTC its mean is MSE over each sample's future actions.
+
+        rtc_delays optionally fixes delays for reproducible evaluation; normal training samples them.
+        """
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=True)
 
         if noise is None:
@@ -324,7 +341,25 @@ class PI0Pytorch(nn.Module):
         if time is None:
             time = self.sample_time(actions.shape[0], actions.device)
 
-        time_expanded = time[:, None, None]
+        predict_mask = None
+        if self.config.pytorch_rtc_config is not None:
+            if rtc_delays is None:
+                delays = _rtc.sample_delays(actions.shape[0], self.config.pytorch_rtc_config, actions.device)
+            else:
+                delays = rtc_delays.to(device=actions.device)
+                if (
+                    delays.shape != (actions.shape[0],)
+                    or delays.dtype not in (torch.int32, torch.int64)
+                    or torch.any(delays < 0)
+                    or torch.any(delays >= self.config.pytorch_rtc_config.max_delay)
+                ):
+                    raise ValueError("rtc_delays must be integer [batch_size] values in [0, max_delay)")
+            time, predict_mask = _rtc.condition_time(time, delays, actions.shape[1])
+            time_expanded = time[..., None]
+        else:
+            if rtc_delays is not None:
+                raise ValueError("rtc_delays requires pytorch_rtc_config")
+            time_expanded = time[:, None, None]
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
@@ -371,12 +406,25 @@ class PI0Pytorch(nn.Module):
 
         v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
 
-        return F.mse_loss(u_t, v_t, reduction="none")
+        losses = F.mse_loss(u_t, v_t, reduction="none")
+        return losses if predict_mask is None else _rtc.mask_loss(losses, predict_mask)
 
     @torch.no_grad()
-    def sample_actions(self, device, observation, noise=None, num_steps=10) -> Tensor:
-        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
+    def sample_actions(
+        self, device, observation, noise=None, num_steps=10, *, prev_actions=None, prefix_len=0
+    ) -> Tensor:
+        """Sample [B, H, A] actions, optionally locking an aligned, normalized model-space prefix."""
         bsize = observation.state.shape[0]
+        if not isinstance(prefix_len, int) or not 0 <= prefix_len <= self.config.action_horizon:
+            raise ValueError("prefix_len must be an integer between zero and action_horizon")
+        if prefix_len:
+            if prev_actions is None or prev_actions.shape != (
+                bsize,
+                self.config.action_horizon,
+                self.config.action_dim,
+            ):
+                raise ValueError("prev_actions must have shape (batch_size, action_horizon, action_dim)")
+            prev_actions = prev_actions.to(device=device, dtype=torch.float32)
         if noise is None:
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
             noise = self.sample_noise(actions_shape, device)
@@ -406,6 +454,10 @@ class PI0Pytorch(nn.Module):
         time = torch.tensor(1.0, dtype=torch.float32, device=device)
         while time >= -dt / 2:
             expanded_time = time.expand(bsize)
+            if prefix_len:
+                x_t = torch.cat([prev_actions[:, :prefix_len], x_t[:, prefix_len:]], dim=1)
+                expanded_time = expanded_time[:, None].expand(-1, self.config.action_horizon).clone()
+                expanded_time[:, :prefix_len] = 0.0
             v_t = self.denoise_step(
                 state,
                 prefix_pad_masks,
@@ -417,6 +469,8 @@ class PI0Pytorch(nn.Module):
             # Euler step - use new tensor assignment instead of in-place operation
             x_t = x_t + dt * v_t
             time += dt
+        if prefix_len:
+            x_t = torch.cat([prev_actions[:, :prefix_len], x_t[:, prefix_len:]], dim=1)
         return x_t
 
     def denoise_step(

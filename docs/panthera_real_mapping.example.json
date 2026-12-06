@@ -1,0 +1,10 @@
+{
+  "schema": "panthera-affine-v1",
+  "verified": false,
+  "evidence": "",
+  "arm_indices": [0, 1, 2, 3, 4, 5],
+  "arm_scale": [1, 1, 1, 1, 1, 1],
+  "arm_offset": [0, 0, 0, 0, 0, 0],
+  "gripper_state_closed_open": [null, null],
+  "gripper_action_closed_open": [null, null]
+}

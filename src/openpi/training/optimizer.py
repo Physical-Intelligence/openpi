@@ -32,6 +32,35 @@ class CosineDecaySchedule(LRScheduleConfig):
 
 
 @dataclasses.dataclass(frozen=True)
+class WarmupStableDecaySchedule(LRScheduleConfig):
+    """Warm up, hold the peak rate, then quadratically decay over optimizer steps."""
+
+    warmup_steps: int = 1_000
+    peak_lr: float = 5e-5
+    decay_start_steps: int = 40_000
+    decay_steps: int = 50_000
+    decay_lr: float = 0.0
+
+    def __post_init__(self):
+        if not 0 <= self.warmup_steps <= self.decay_start_steps < self.decay_steps:
+            raise ValueError("WSD requires 0 <= warmup_steps <= decay_start_steps < decay_steps")
+        if not 0 <= self.decay_lr <= self.peak_lr:
+            raise ValueError("WSD requires 0 <= decay_lr <= peak_lr")
+
+    def create(self) -> optax.Schedule:
+        def schedule(step):
+            init_lr = self.peak_lr / (self.warmup_steps + 1)
+            warmup = init_lr + (self.peak_lr - init_lr) * step / max(1, self.warmup_steps)
+            progress = jnp.clip(
+                (step - self.decay_start_steps) / (self.decay_steps - self.decay_start_steps), 0.0, 1.0
+            )
+            decayed = self.decay_lr + (self.peak_lr - self.decay_lr) * (1.0 - progress) ** 2
+            return jnp.where(step < self.warmup_steps, warmup, decayed)
+
+        return schedule
+
+
+@dataclasses.dataclass(frozen=True)
 class RsqrtDecaySchedule(LRScheduleConfig):
     """Inverse square root decay schedule with warmup."""
 

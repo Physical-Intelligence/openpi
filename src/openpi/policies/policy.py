@@ -68,7 +68,45 @@ class Policy(BasePolicy):
     def infer(self, obs: dict, *, noise: np.ndarray | None = None) -> dict:  # type: ignore[misc]
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
+        # RTC requests carry absolute, already time-aligned actions in the same
+        # coordinates as the public policy output. Rebase against THIS observation.
+        prefix_len = inputs.pop("rtc_prefix_len", 0)
+        previous = inputs.pop("rtc_prev_actions", None)
+        if isinstance(prefix_len, bool) or not isinstance(prefix_len, (int, np.integer)):
+            raise ValueError("rtc_prefix_len must be an integer")
+        prefix_len = int(prefix_len)
+        if prefix_len < 0 or (prefix_len == 0 and previous is not None):
+            raise ValueError("RTC actions require a positive rtc_prefix_len")
+        if prefix_len:
+            config = self._model.config
+            rtc_config = getattr(config, "pytorch_rtc_config", None)
+            if not self._is_pytorch_model or rtc_config is None:
+                raise ValueError("RTC prefix requires a PyTorch RTC-trained model")
+            if prefix_len >= rtc_config.max_delay or prefix_len > config.action_horizon:
+                raise ValueError("RTC prefix exceeds the trained delay range")
+            previous = np.asarray(previous, dtype=np.float32)
+            if (
+                previous.ndim != 2
+                or previous.shape[0] < prefix_len
+                or previous.shape[0] > config.action_horizon
+                or not np.isfinite(previous).all()
+            ):
+                raise ValueError("rtc_prev_actions must contain finite aligned [steps, action_dim] actions")
+            # Pad only unused positions; the sampler locks exactly prefix_len steps.
+            inputs["actions"] = np.concatenate(
+                [
+                    previous.copy(),
+                    np.repeat(previous[-1:], config.action_horizon - len(previous), axis=0),
+                ]
+            )
         inputs = self._input_transform(inputs)
+        rtc_actions = inputs.pop("actions", None) if prefix_len else None
+        if prefix_len and (
+            rtc_actions is None
+            or rtc_actions.shape != (self._model.config.action_horizon, self._model.config.action_dim)
+            or not np.isfinite(rtc_actions).all()
+        ):
+            raise ValueError("RTC input transforms must produce finite model-space actions")
         if not self._is_pytorch_model:
             # Make a batch and convert to jax.Array.
             inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
@@ -80,6 +118,11 @@ class Policy(BasePolicy):
 
         # Prepare kwargs for sample_actions
         sample_kwargs = dict(self._sample_kwargs)
+        if prefix_len:
+            sample_kwargs.update(
+                prev_actions=torch.as_tensor(rtc_actions, device=self._pytorch_device)[None],
+                prefix_len=prefix_len,
+            )
         if noise is not None:
             noise = torch.from_numpy(noise).to(self._pytorch_device) if self._is_pytorch_model else jnp.asarray(noise)
 

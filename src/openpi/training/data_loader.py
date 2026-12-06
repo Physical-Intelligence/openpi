@@ -1,10 +1,13 @@
 from collections.abc import Iterator, Sequence
+import json
 import logging
 import multiprocessing
 import os
+import pathlib
 import typing
 from typing import Literal, Protocol, SupportsIndex, TypeVar
 
+import datasets
 import jax
 import jax.numpy as jnp
 try:
@@ -17,9 +20,66 @@ import torch
 import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
+import openpi.training.panthera_data as panthera
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
+
+
+class ColumnCompatibleHfDataset(datasets.Dataset):
+    """Preserve eager column reads without decoding unrelated image columns."""
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            return self.select_columns([key])[:][key]
+        return super().__getitem__(key)
+
+
+class CompatibleLeRobotDataset(lerobot_dataset.LeRobotDataset):
+    """Keep the pinned LeRobot reader compatible with datasets Column objects."""
+
+    def load_hf_dataset(self):
+        source = super().load_hf_dataset()
+        result = ColumnCompatibleHfDataset(
+            source.data,
+            info=source.info,
+            split=source.split,
+            indices_table=source._indices,  # noqa: SLF001
+            fingerprint=source._fingerprint,  # noqa: SLF001
+        )
+        fmt = source.format
+        result.set_format(
+            type=fmt["type"],
+            columns=fmt["columns"],
+            output_all_columns=fmt["output_all_columns"],
+            **fmt["format_kwargs"],
+        )
+        return result
+
+    def _query_hf_dataset(self, query_indices: dict[str, list[int]]) -> dict:
+        return {
+            key: torch.stack(list(self.hf_dataset.select(indices).select_columns([key])[:][key]))
+            for key, indices in query_indices.items()
+            if key not in self.meta.video_keys
+        }
+
+    def _get_query_timestamps(self, current_ts, query_indices=None):
+        result = {}
+        for key in self.meta.video_keys:
+            if query_indices is not None and key in query_indices:
+                values = self.hf_dataset.select(query_indices[key]).select_columns(["timestamp"])[:]["timestamp"]
+                result[key] = torch.stack(list(values)).tolist()
+            else:
+                result[key] = [current_ts]
+        return result
+
+
+def _lerobot_dataset_cls():
+    """Use CompatibleLeRobotDataset for pinned lerobot.common.datasets, else native LeRobotDataset."""
+    base = lerobot_dataset.LeRobotDataset
+    if all(hasattr(base, attr) for attr in ("load_hf_dataset", "_query_hf_dataset", "_get_query_timestamps")):
+        return CompatibleLeRobotDataset
+    return base
 
 
 class Dataset(Protocol[T_co]):
@@ -134,6 +194,26 @@ def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
     """Create a dataset for training."""
+    if data_config.panthera_mixture is not None:
+        mix = data_config.panthera_mixture
+        if action_horizon != 50:
+            raise ValueError("clean_v2 requires action_horizon=50")
+        mapping = panthera.ActionMapping(mix.mapping_path)
+        real = panthera.CleanRealDataset(mix, mapping=mapping)
+        metadata = lerobot_dataset.LeRobotDatasetMetadata(mix.sim_repo_id)
+        if (metadata.root / "INCOMPLETE").exists():
+            raise ValueError("Simulation export is INCOMPLETE")
+        if metadata.fps != 30:
+            raise ValueError("Panthera sim/real mixing currently requires 30 Hz simulation")
+        sim = _lerobot_dataset_cls()(
+            mix.sim_repo_id, delta_timestamps={"actions": [t / metadata.fps for t in range(action_horizon)]}
+        )
+        if data_config.norm_stats is not None:
+            assets = pathlib.Path(data_config.mixture_assets_dir)
+            recorded = json.loads((assets / "mixture_provenance.json").read_text())
+            if recorded != panthera.provenance(mix, metadata.root):
+                raise ValueError("Mixed normalization is stale: recompute stats for this mapping/split/mixture")
+        return panthera.MixtureDataset(panthera.SimDataset(sim, metadata, mix), real)
     repo_id = data_config.repo_id
     if repo_id is None:
         raise ValueError("Repo ID is not set. Cannot create dataset.")
@@ -141,7 +221,7 @@ def create_torch_dataset(
         return FakeDataset(model_config, num_samples=1024)
 
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    dataset = lerobot_dataset.LeRobotDataset(
+    dataset = _lerobot_dataset_cls()(
         data_config.repo_id,
         delta_timestamps={
             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
@@ -150,6 +230,11 @@ def create_torch_dataset(
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
+
+    if data_config.training_episodes is not None:
+        dataset = torch.utils.data.Subset(
+            dataset, panthera.episode_frame_indices(dataset_meta.episodes, data_config.training_episodes)
+        )
 
     return dataset
 
@@ -268,6 +353,7 @@ def create_data_loader(
         seed=config.seed,
         skip_norm_stats=skip_norm_stats,
         framework=framework,
+        pin_memory=bool(getattr(config, "pytorch_fast_ddp", False)) and framework == "pytorch",
     )
 
 
@@ -284,6 +370,7 @@ def create_torch_data_loader(
     num_workers: int = 0,
     seed: int = 0,
     framework: str = "jax",
+    pin_memory: bool = False,
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
     """Create a data loader for training.
 
@@ -303,6 +390,7 @@ def create_torch_data_loader(
         seed: The seed to use for shuffling the data.
     """
     dataset = create_torch_dataset(data_config, action_horizon, model_config)
+    mixture_dataset = dataset if data_config.panthera_mixture is not None else None
     dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
 
     # Use TorchDataLoader for both frameworks
@@ -324,6 +412,24 @@ def create_torch_data_loader(
     else:
         local_batch_size = batch_size // jax.process_count()
 
+    if mixture_dataset is not None:
+        if framework != "pytorch":
+            raise ValueError("Panthera mixed training currently supports the PyTorch backend")
+        distributed = torch.distributed.is_initialized()
+        world_size = torch.distributed.get_world_size() if distributed else 1
+        rank = torch.distributed.get_rank() if distributed else 0
+        if batch_size < world_size or batch_size % world_size:
+            raise ValueError("Global batch_size must be positive and divisible by DDP world size")
+        sampler = panthera.MixtureSampler(
+            len(mixture_dataset.sim),
+            len(mixture_dataset.real),
+            data_config.panthera_mixture,
+            seed=seed,
+            rank=rank,
+            world_size=world_size,
+            local_batch_size=local_batch_size,
+        )
+
     logging.info(f"local_batch_size: {local_batch_size}")
     data_loader = TorchDataLoader(
         dataset,
@@ -335,6 +441,7 @@ def create_torch_data_loader(
         num_workers=num_workers,
         seed=seed,
         framework=framework,
+        pin_memory=pin_memory,
     )
 
     return DataLoaderImpl(data_config, data_loader)
@@ -396,6 +503,7 @@ class TorchDataLoader:
         num_workers: int = 0,
         seed: int = 0,
         framework: str = "jax",
+        pin_memory: bool = False,
     ):
         """Create a PyTorch data loader.
 
@@ -446,6 +554,7 @@ class TorchDataLoader:
             worker_init_fn=_worker_init_fn,
             drop_last=True,
             generator=generator,
+            pin_memory=pin_memory,
         )
 
     @property
@@ -454,7 +563,12 @@ class TorchDataLoader:
 
     def __iter__(self):
         num_items = 0
+        epoch = 0
         while True:
+            # The iterator is infinite: advance distributed shuffling on each pass.
+            sampler = self._data_loader.sampler
+            if hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
             data_iter = iter(self._data_loader)
             while True:
                 if self._num_batches is not None and num_items >= self._num_batches:
@@ -469,6 +583,7 @@ class TorchDataLoader:
                     yield jax.tree.map(lambda x: jax.make_array_from_process_local_data(self._sharding, x), batch)
                 else:
                     yield jax.tree.map(torch.as_tensor, batch)
+            epoch += 1
 
 
 def _collate_fn(items):

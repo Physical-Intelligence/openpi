@@ -1,5 +1,6 @@
 import dataclasses
-from typing import TYPE_CHECKING
+import math
+from typing import TYPE_CHECKING, Literal
 
 import flax.nnx as nnx
 import jax
@@ -13,6 +14,23 @@ import openpi.shared.nnx_utils as nnx_utils
 
 if TYPE_CHECKING:
     from openpi.models.pi0 import Pi0
+
+
+@dataclasses.dataclass(frozen=True)
+class RTCConfig:
+    """PyTorch RTC training; max_delay is exclusive and must not exceed the horizon."""
+
+    max_delay: int = 7
+    distribution: Literal["exponential", "uniform"] = "exponential"
+    temperature: float = 1.0
+
+    def __post_init__(self):
+        if not isinstance(self.max_delay, int) or self.max_delay < 1:
+            raise ValueError("RTC max_delay must be a positive integer")
+        if self.distribution not in ("exponential", "uniform"):
+            raise ValueError("RTC distribution must be exponential or uniform")
+        if not math.isfinite(self.temperature) or self.temperature <= 0:
+            raise ValueError("RTC temperature must be finite and positive")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -33,8 +51,20 @@ class Pi0Config(_model.BaseModelConfig):
     discrete_state_input: bool = None  # type: ignore
 
     pytorch_compile_mode: str | None = "max-autotune"
+    pytorch_image_augmentation: bool = True
+
+    # PyTorch-only LoRA; zero keeps the existing full-finetuning behavior.
+    pytorch_lora_rank: int = 0
+    pytorch_lora_alpha: float = 32.0
+
+    # None preserves ordinary flow matching. Set RTCConfig() to train with clean prefixes.
+    pytorch_rtc_config: RTCConfig | None = None
 
     def __post_init__(self):
+        if self.pytorch_lora_rank < 0:
+            raise ValueError("pytorch_lora_rank must be nonnegative")
+        if self.pytorch_rtc_config is not None and self.pytorch_rtc_config.max_delay > self.action_horizon:
+            raise ValueError("RTC max_delay must not exceed action_horizon (at least one target must remain)")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:
@@ -56,6 +86,10 @@ class Pi0Config(_model.BaseModelConfig):
 
     @override
     def create(self, rng: at.KeyArrayLike) -> "Pi0":
+        if self.pytorch_rtc_config is not None:
+            raise ValueError("pytorch_rtc_config requires the PyTorch backend; JAX RTC is not implemented")
+        if self.pytorch_lora_rank:
+            raise ValueError("pytorch_lora_rank requires scripts/train_pytorch.py; it is not a JAX LoRA config")
         from openpi.models.pi0 import Pi0
 
         return Pi0(self, rngs=nnx.Rngs(rng))

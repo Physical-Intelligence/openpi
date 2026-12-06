@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import dataclasses
 import difflib
 import logging
+import math
 import os
 import pathlib
 from typing import Any, Literal, Protocol, TypeAlias
@@ -28,6 +29,7 @@ import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
 import openpi.training.misc.roboarena_config as roboarena_config
 import openpi.training.optimizer as _optimizer
+from openpi.training.panthera_data import PantheraMixtureConfig
 import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
 
@@ -98,6 +100,10 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # List of datasets to sample from: name, version, weight, and optionally filter_dict_path
     datasets: Sequence[droid_rlds_dataset.RLDSDataset] = ()
+    # Optional original episode IDs; keep every frame and LeRobot boundary padding.
+    training_episodes: tuple[int, ...] | None = None
+    panthera_mixture: PantheraMixtureConfig | None = None
+    mixture_assets_dir: str | None = None
 
 
 class GroupFactory(Protocol):
@@ -407,6 +413,23 @@ class LeRobotPantheraDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class PantheraMixedDataConfig(LeRobotLiberoDataConfig):
+    repo_id: str = "local/panthera_sim_real"
+    extra_delta_transform: bool = True
+    mixture: PantheraMixtureConfig = dataclasses.field(default_factory=PantheraMixtureConfig)
+
+    def create(self, assets_dirs, model_config):
+        if model_config.action_horizon != 50 or not self.extra_delta_transform:
+            raise ValueError("Panthera mixed data requires horizon=50 and exactly one absolute-to-delta transform")
+        base = super().create(assets_dirs, model_config)
+        return dataclasses.replace(
+            base,
+            panthera_mixture=self.mixture,
+            mixture_assets_dir=str(pathlib.Path(self.assets.assets_dir or assets_dirs) / base.asset_id),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class RLDSDroidDataConfig(DataConfigFactory):
     """
     Config for training on DROID, using RLDS data format (for efficient training on larger datasets).
@@ -535,6 +558,13 @@ class TrainConfig:
 
     # Precision for PyTorch training.
     pytorch_training_precision: Literal["bfloat16", "float32"] = "bfloat16"
+    # Gradient checkpointing mode for PyTorch training ("default" keeps legacy nested GC;
+    # "single_layer" removes redundant outer wrapper; "half_layers" checkpoints even layers only;
+    # "off" disables gradient checkpointing completely).
+    pytorch_gc_mode: Literal["default", "single_layer", "half_layers", "off"] = "default"
+    # Opt-in hardware-level PyTorch DDP/loader optimizations (cudnn benchmark, TF32, static_graph,
+    # pin_memory, non_blocking H2D, fused AdamW). Default False preserves all existing configs.
+    pytorch_fast_ddp: bool = False
 
     lr_schedule: _optimizer.LRScheduleConfig = dataclasses.field(default_factory=_optimizer.CosineDecaySchedule)
     optimizer: _optimizer.OptimizerConfig = dataclasses.field(default_factory=_optimizer.AdamW)
@@ -553,8 +583,10 @@ class TrainConfig:
 
     # Random seed that will be used by random generators during training.
     seed: int = 42
-    # Global batch size.
+    # Global microbatch size across all devices.
     batch_size: int = 32
+    # PyTorch only: microbatches per optimizer update; effective batch = batch_size * this value.
+    gradient_accumulation_steps: int = 1
     # Number of workers to use for the data loader. Increasing this number will speed up data loading but
     # will increase memory and CPU usage.
     num_workers: int = 2
@@ -565,6 +597,9 @@ class TrainConfig:
     log_interval: int = 100
     # How often (in steps) to save checkpoints.
     save_interval: int = 1000
+    # PyTorch only: when set, use elapsed seconds instead of step intervals.
+    # The final training step is always saved.
+    save_interval_seconds: float | None = None
     # If set, any existing checkpoints matching step % keep_period == 0 will not be deleted.
     keep_period: int | None = 5000
 
@@ -603,8 +638,16 @@ class TrainConfig:
         return nnx.All(nnx.Param, nnx.Not(self.freeze_filter))
 
     def __post_init__(self) -> None:
+        if not isinstance(self.gradient_accumulation_steps, int) or self.gradient_accumulation_steps < 1:
+            raise ValueError("gradient_accumulation_steps must be a positive integer")
+        if self.pytorch_gc_mode not in ("default", "single_layer", "half_layers", "off"):
+            raise ValueError(f"Unsupported pytorch_gc_mode: {self.pytorch_gc_mode}")
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.save_interval_seconds is not None and (
+            not math.isfinite(self.save_interval_seconds) or self.save_interval_seconds <= 0
+        ):
+            raise ValueError("save_interval_seconds must be finite and positive")
 
 
 # Use `get_config` if you need to get a config by name in your code.
@@ -791,7 +834,7 @@ _CONFIGS = [
         # Turn off EMA for LoRA finetuning.
         ema_decay=None,
     ),
-    # Panthera configs read OPENPI_DATASET_REPO so new datasets work without editing config.py.
+    # Panthera JAX configs (RoboTwin 7-DoF single-arm / 14-DoF bimanual; override repo via OPENPI_DATASET_REPO).
     TrainConfig(
         name="pi05_panthera_single_lora",
         model=pi0_config.Pi0Config(
@@ -1140,7 +1183,112 @@ _CONFIGS = [
     # RoboArena & PolaRiS configs.
     *roboarena_config.get_roboarena_configs(),
     *polaris_config.get_polaris_configs(),
+    #
+    # Panthera PyTorch configs (LoRA / RTC / sim+real mixed / full-FT).
+    #
+    TrainConfig(
+        name="pi05_panthera",
+        model=pi0_config.Pi0Config(pi05=True, action_horizon=50),
+        data=LeRobotLiberoDataConfig(
+            repo_id="local/panthera_pillbottle",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+        ),
+        batch_size=8,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=5e-5,
+            decay_steps=20_000,
+            decay_lr=5e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_base/params"),
+        pytorch_weight_path="./checkpoints/base/pi05_base_pytorch",
+        num_train_steps=20_000,
+    ),
+    TrainConfig(
+        name="pi05_panthera_lora",
+        model=pi0_config.Pi0Config(
+            pi05=True,
+            action_horizon=50,
+            pytorch_compile_mode=None,
+            pytorch_lora_rank=16,
+            pytorch_lora_alpha=32.0,
+        ),
+        data=LeRobotLiberoDataConfig(
+            repo_id="local/panthera_pillbottle",
+            base_config=DataConfig(prompt_from_task=True),
+            extra_delta_transform=True,
+        ),
+        batch_size=1,
+        lr_schedule=_optimizer.CosineDecaySchedule(
+            warmup_steps=500,
+            peak_lr=5e-5,
+            decay_steps=20_000,
+            decay_lr=5e-6,
+        ),
+        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
+        pytorch_weight_path="./checkpoints/base/pi05_base_pytorch",
+        ema_decay=None,
+        num_train_steps=20_000,
+    ),
 ]
+
+_panthera_lora = next(config for config in _CONFIGS if config.name == "pi05_panthera_lora")
+_CONFIGS.append(
+    dataclasses.replace(
+        _panthera_lora,
+        name="pi05_panthera_lora_rtc",
+        model=dataclasses.replace(_panthera_lora.model, pytorch_rtc_config=pi0_config.RTCConfig()),
+        # Reuse the original dataset normalization statistics.
+        assets_base_dir=_panthera_lora.assets_base_dir,
+        data=dataclasses.replace(
+            _panthera_lora.data,
+            assets=AssetsConfig(assets_dir="./assets/pi05_panthera_lora", asset_id="local/panthera_pillbottle"),
+        ),
+    )
+)
+
+_CONFIGS.append(
+    dataclasses.replace(
+        _panthera_lora,
+        name="pi05_panthera_sim_real_rtc",
+        model=dataclasses.replace(_panthera_lora.model, pytorch_rtc_config=pi0_config.RTCConfig()),
+        data=PantheraMixedDataConfig(),
+        batch_size=8,
+        num_train_steps=1000,
+        save_interval=250,
+        lr_schedule=_optimizer.CosineDecaySchedule(warmup_steps=100, peak_lr=1e-5, decay_steps=1000, decay_lr=1e-6),
+    )
+)
+
+# Dream Machines full-FT baseline, adapted to the local Panthera dataset.
+# The blog does not publish warmup length, final LR, or AdamW parameters.
+_panthera_full = next(c for c in _CONFIGS if c.name == "pi05_panthera")
+_CONFIGS.append(
+    dataclasses.replace(
+        _panthera_full,
+        name="pi05_panthera_full_blog",
+        model=dataclasses.replace(
+            _panthera_full.model,
+            pytorch_compile_mode=None,
+            pytorch_image_augmentation=False,
+            pytorch_lora_rank=0,
+        ),
+        data=dataclasses.replace(_panthera_full.data, extra_delta_transform=False),
+        pytorch_weight_path="./checkpoints/base/pi05_base_pytorch",
+        checkpoint_base_dir="./checkpoints/full-ft",
+        batch_size=32,  # Four GPUs x eight samples.
+        gradient_accumulation_steps=8,  # Effective batch size 256.
+        num_workers=2,
+        num_train_steps=50_000,
+        lr_schedule=_optimizer.WarmupStableDecaySchedule(),
+        ema_decay=None,
+        log_interval=10,
+        save_interval=2000,
+        wandb_enabled=False,
+    )
+)
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
