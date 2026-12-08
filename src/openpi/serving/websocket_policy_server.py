@@ -24,11 +24,22 @@ class WebsocketPolicyServer:
         host: str = "0.0.0.0",
         port: int | None = None,
         metadata: dict | None = None,
+        model_identity: str | None = None,
     ) -> None:
+        """
+        Args:
+            model_identity: Identifies the model being served (e.g. a hash of the
+                checkpoint). Sent in the connection metadata and with every reply,
+                so a client can tell if the model behind a long-lived connection
+                changes.
+        """
         self._policy = policy
         self._host = host
         self._port = port
-        self._metadata = metadata or {}
+        self._metadata = dict(metadata or {})
+        self._model_identity = model_identity
+        if model_identity is not None:
+            self._metadata["model_identity"] = model_identity
         logging.getLogger("websockets.server").setLevel(logging.INFO)
 
     def serve_forever(self) -> None:
@@ -60,6 +71,8 @@ class WebsocketPolicyServer:
                 infer_time = time.monotonic()
                 action = self._policy.infer(obs)
                 infer_time = time.monotonic() - infer_time
+                if self._model_identity is not None:
+                    action["model_identity"] = self._model_identity
 
                 action["server_timing"] = {
                     "infer_ms": infer_time * 1000,
