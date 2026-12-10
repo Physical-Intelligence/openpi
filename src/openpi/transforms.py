@@ -391,12 +391,13 @@ def transform_dict(patterns: Mapping[str, str | None], tree: at.PyTree) -> at.Py
                 raise ValueError(f"Key '{new_k}' already exists in output")
             output[new_k] = data[k]
 
-    # Validate the output structure to make sure that it can be unflattened.
-    names = sorted(output)
-    for i in range(len(names) - 1):
-        name, next_name = names[i : i + 2]
-        if next_name.startswith(name + "/"):
-            raise ValueError(f"Leaf '{name}' aliases a node of '{next_name}'")
+    # Validate the output structure to make sure that it can be unflattened. Comparing only neighbours in
+    # sorted order is not enough, since keys such as "a.b" sort between "a" and "a/b".
+    for name in output:
+        parts = name.split("/")
+        for i in range(1, len(parts)):
+            if (prefix := "/".join(parts[:i])) in output:
+                raise ValueError(f"Leaf '{prefix}' aliases a node of '{name}'")
 
     return unflatten_dict(output)
 

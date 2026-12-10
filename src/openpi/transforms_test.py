@@ -110,6 +110,16 @@ def test_transform_dict():
     output = _transforms.transform_dict({"(.+)/c": r"\1/d"}, input)
     assert output == {"a": {"b": 1, "d": 1}, "b": {"d": 2}}
 
+    # Raises an error since the renamed key would be nested under an existing leaf.
+    input = {"a": 1, "b": {"c": 2}}
+    with pytest.raises(ValueError, match="Leaf 'a' aliases a node of 'a/c'"):
+        _transforms.transform_dict({"b/c": "a/c"}, input)
+
+    # Same, but with a key that sorts between the leaf and the aliased node ('.' < '/').
+    for input in ({"a": 1, "a.x": 3, "b": {"c": 2}}, {"b": {"c": 2}, "a": 1, "a.x": 3}):
+        with pytest.raises(ValueError, match="Leaf 'a' aliases a node of 'a/c'"):
+            _transforms.transform_dict({"b/c": "a/c"}, input)
+
 
 def test_extract_prompt_from_task():
     transform = _transforms.PromptFromLeRobotTask({1: "Hello, world!"})
