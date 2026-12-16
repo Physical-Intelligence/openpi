@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 import openpi.models.model as _model
+from openpi.training import lerobot_v3_dataset
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
 import openpi.transforms as _transforms
@@ -137,18 +138,27 @@ def create_torch_dataset(
     if repo_id == "fake":
         return FakeDataset(model_config, num_samples=1024)
 
-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    dataset = lerobot_dataset.LeRobotDataset(
-        data_config.repo_id,
-        delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
-        },
-    )
+    if lerobot_v3_dataset.is_v3_dataset(repo_id):
+        dataset_meta = lerobot_v3_dataset.LeRobotV3DatasetMetadata(repo_id)
+        dataset = lerobot_v3_dataset.LeRobotV3Dataset(
+            dataset_meta, delta_timestamps=_action_delta_timestamps(data_config, action_horizon, dataset_meta.fps)
+        )
+    else:
+        dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+        dataset = lerobot_dataset.LeRobotDataset(
+            repo_id, delta_timestamps=_action_delta_timestamps(data_config, action_horizon, dataset_meta.fps)
+        )
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
 
     return dataset
+
+
+def _action_delta_timestamps(
+    data_config: _config.DataConfig, action_horizon: int, fps: float
+) -> dict[str, list[float]]:
+    return {key: [t / fps for t in range(action_horizon)] for key in data_config.action_sequence_keys}
 
 
 def create_rlds_dataset(

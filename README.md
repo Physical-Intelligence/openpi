@@ -138,6 +138,8 @@ uv run examples/libero/convert_libero_data_to_lerobot.py --data_dir /path/to/you
 
 **Note:** If you just want to fine-tune on LIBERO, you can skip this step, because our LIBERO fine-tuning configs point to a pre-converted LIBERO dataset. This step is merely an example that you can adapt to your own data.
 
+**Note:** Training reads LeRobot datasets in both the v2.x format (written by the LeRobot version openpi installs) and the v3.0 format (written by recent LeRobot releases). The format is picked from the dataset's `meta/info.json`, or for Hub datasets without a local copy, from its version tags (a v2.x tag is preferred when both exist).
+
 ### 2. Defining training configs and running training
 
 To fine-tune a base model on your own data, you need to define configs for data processing and training. We provide example configs with detailed comments for LIBERO below, which you can modify for your own dataset:
