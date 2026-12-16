@@ -194,6 +194,8 @@ class LeRobotV3Dataset(torch.utils.data.Dataset):
         if download:
             meta.download_files()
 
+        # Passing the features explicitly also skips the feature metadata embedded in the files, which `datasets>=4`
+        # (used by recent LeRobot) writes in a form the installed `datasets` can't parse.
         self.hf_dataset = datasets.load_dataset(
             "parquet",
             data_files=[str(p) for p in meta.data_paths()],

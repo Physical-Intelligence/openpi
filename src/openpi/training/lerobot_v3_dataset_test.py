@@ -9,6 +9,7 @@ import numpy as np
 import packaging.version
 import pandas as pd
 import PIL.Image
+import pyarrow.parquet as pq
 import pytest
 
 from openpi.models import pi0_config
@@ -62,6 +63,19 @@ def _write_video(path: pathlib.Path, num_frames: int) -> None:
             image = np.full((IMAGE_SIZE, IMAGE_SIZE, 3), _gray(i), dtype=np.uint8)
             container.mux(stream.encode(av.VideoFrame.from_ndarray(image, format="rgb24")))
         container.mux(stream.encode())
+
+
+def _as_written_by_datasets_4(path: pathlib.Path) -> None:
+    """Rewrites the embedded feature metadata the way `datasets>=4` (used by recent LeRobot) writes it.
+
+    `datasets>=4` calls sequences "List", a type the `datasets` version openpi installs can't parse.
+    """
+    table = pq.read_table(path)
+    metadata = json.loads(table.schema.metadata[b"huggingface"])
+    for feature in metadata["info"]["features"].values():
+        if feature["_type"] == "Sequence":
+            feature["_type"] = "List"
+    pq.write_table(table.replace_schema_metadata({b"huggingface": json.dumps(metadata).encode()}), path)
 
 
 def _write_v3_dataset(root: pathlib.Path) -> None:
@@ -133,6 +147,7 @@ def _write_v3_dataset(root: pathlib.Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         columns = {key: [row[key] for row in rows] for key in hf_features}
         datasets.Dataset.from_dict(columns, features=hf_features).to_parquet(path)
+        _as_written_by_datasets_4(path)
 
     _write_video(root / "videos/observation.images.top/chunk-000/file-000.mp4", total_frames)
 
