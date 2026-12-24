@@ -56,7 +56,7 @@ def preprocess_observation_pytorch(
             # Apply PyTorch-based augmentations
             if "wrist" not in key:
                 # Geometric augmentations for non-wrist cameras
-                height, width = image.shape[1:3]
+                batch_size, height, width = image.shape[:3]
 
                 # Random crop and resize
                 crop_height = int(height * 0.95)
@@ -66,10 +66,13 @@ def preprocess_observation_pytorch(
                 max_h = height - crop_height
                 max_w = width - crop_width
                 if max_h > 0 and max_w > 0:
-                    # Use tensor operations instead of .item() for torch.compile compatibility
-                    start_h = torch.randint(0, max_h + 1, (1,), device=image.device)
-                    start_w = torch.randint(0, max_w + 1, (1,), device=image.device)
-                    image = image[:, start_h : start_h + crop_height, start_w : start_w + crop_width, :]
+                    # Sample a crop offset per example, like the JAX pipeline does.
+                    start_h = torch.randint(0, max_h + 1, (batch_size,), device=image.device)
+                    start_w = torch.randint(0, max_w + 1, (batch_size,), device=image.device)
+                    rows = start_h[:, None] + torch.arange(crop_height, device=image.device)
+                    cols = start_w[:, None] + torch.arange(crop_width, device=image.device)
+                    batch_idx = torch.arange(batch_size, device=image.device)[:, None, None]
+                    image = image[batch_idx, rows[:, :, None], cols[:, None, :]]
 
                 # Resize back to original size
                 image = torch.nn.functional.interpolate(
@@ -79,12 +82,12 @@ def preprocess_observation_pytorch(
                     align_corners=False,
                 ).permute(0, 2, 3, 1)  # [b, c, h, w] -> [b, h, w, c]
 
-                # Random rotation (small angles)
-                # Use tensor operations instead of .item() for torch.compile compatibility
-                angle = torch.rand(1, device=image.device) * 10 - 5  # Random angle between -5 and 5 degrees
-                if torch.abs(angle) > 0.1:  # Only rotate if angle is significant
-                    # Convert to radians
-                    angle_rad = angle * torch.pi / 180.0
+                # Random rotation (small angles), one angle per example
+                angle = torch.rand(batch_size, device=image.device) * 10 - 5  # Random angle between -5 and 5 degrees
+                angle = torch.where(torch.abs(angle) > 0.1, angle, torch.zeros_like(angle))
+                if torch.any(angle != 0):  # Only rotate if some angle is significant
+                    # Convert to radians, shaped to broadcast over [b, h, w]
+                    angle_rad = (angle * torch.pi / 180.0)[:, None, None]
 
                     # Create rotation matrix
                     cos_a = torch.cos(angle_rad)
@@ -119,19 +122,21 @@ def preprocess_observation_pytorch(
             # Color augmentations for all cameras
             # Random brightness
             # Use tensor operations instead of .item() for torch.compile compatibility
-            brightness_factor = 0.7 + torch.rand(1, device=image.device) * 0.6  # Random factor between 0.7 and 1.3
+            # Each example gets its own factors, shaped [b, 1, 1, 1].
+            factor_shape = (image.shape[0], 1, 1, 1)
+            brightness_factor = 0.7 + torch.rand(factor_shape, device=image.device) * 0.6  # Between 0.7 and 1.3
             image = image * brightness_factor
 
             # Random contrast
             # Use tensor operations instead of .item() for torch.compile compatibility
-            contrast_factor = 0.6 + torch.rand(1, device=image.device) * 0.8  # Random factor between 0.6 and 1.4
+            contrast_factor = 0.6 + torch.rand(factor_shape, device=image.device) * 0.8  # Between 0.6 and 1.4
             mean = image.mean(dim=[1, 2, 3], keepdim=True)
             image = (image - mean) * contrast_factor + mean
 
             # Random saturation (convert to HSV, modify S, convert back)
             # For simplicity, we'll just apply a random scaling to the color channels
             # Use tensor operations instead of .item() for torch.compile compatibility
-            saturation_factor = 0.5 + torch.rand(1, device=image.device) * 1.0  # Random factor between 0.5 and 1.5
+            saturation_factor = 0.5 + torch.rand(factor_shape, device=image.device) * 1.0  # Between 0.5 and 1.5
             gray = image.mean(dim=-1, keepdim=True)
             image = gray + (image - gray) * saturation_factor
 
