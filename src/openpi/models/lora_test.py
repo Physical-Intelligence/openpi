@@ -92,3 +92,25 @@ def test_lora_ffn_same_output():
     output_lora = ffn_lora.apply(params_lora, x)
 
     assert jnp.allclose(output, output_lora)
+
+
+def test_lora_ffn_applies_scaling():
+    # Attention LoRA (Einsum) scales the low-rank update by alpha / rank; the FFN LoRA must do the same.
+    config = lora.LoRAConfig(rank=2, alpha=8.0)
+    ffn = lora.FeedForward(features=8, hidden_dim=32)
+    ffn_lora = lora.FeedForward(features=8, hidden_dim=32, lora_config=config)
+
+    key = jax.random.key(0)
+    x = jax.random.normal(key, (2, 8))
+    p = ffn_lora.init(key, x)["params"]
+
+    # Reference: merge the scaled LoRA updates into the base weights and run the plain FFN.
+    s = config.scaling_value
+    merged = {
+        "gating_einsum": p["gating_einsum"]
+        + s * jnp.einsum("gdr,grh->gdh", p["gating_einsum_lora_a"], p["gating_einsum_lora_b"]),
+        "linear": p["linear"] + s * p["linear_lora_a"] @ p["linear_lora_b"],
+    }
+    expected = ffn.apply({"params": merged}, x)
+
+    assert jnp.allclose(ffn_lora.apply({"params": p}, x), expected, atol=1e-5)
