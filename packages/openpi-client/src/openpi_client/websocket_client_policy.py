@@ -1,4 +1,6 @@
+import contextlib
 import logging
+import socket
 import threading
 import time
 from typing import Dict, Optional, Tuple
@@ -51,8 +53,16 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
     def infer(self, obs: Dict) -> Dict:  # noqa: UP006
         data = self._packer.pack(obs)
         with self._lock:
-            self._ws.send(data)
-            response = self._ws.recv()
+            try:
+                self._ws.send(data)
+                response = self._ws.recv()
+            except BaseException:
+                # The response to this request may still arrive, and the next call would take it for its
+                # own. Drop the connection so that the next call raises instead. Unlike close(), this
+                # does not wait for a server that is busy with inference.
+                with contextlib.suppress(OSError):
+                    self._ws.socket.shutdown(socket.SHUT_RDWR)
+                raise
         if isinstance(response, str):
             # we're expecting bytes; if the server sends a string, it's an error.
             raise RuntimeError(f"Error in inference server:\n{response}")

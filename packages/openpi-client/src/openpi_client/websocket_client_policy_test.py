@@ -4,7 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
 import numpy as np
+import pytest
 import websockets.asyncio.server
+import websockets.exceptions
 
 from openpi_client import msgpack_numpy
 from openpi_client.websocket_client_policy import WebsocketClientPolicy
@@ -71,6 +73,28 @@ def test_concurrent_infer_returns_each_callers_own_actions():
         assert actual == (11, 22)
     finally:
         release.set()
+        connection.close()
+        loop.call_soon_threadsafe(stop.set)
+        thread.join(timeout=5)
+
+
+def test_interrupted_infer_does_not_leave_its_response_for_the_next_call():
+    loop, stop, port, thread = _start_echo_server()
+    client = WebsocketClientPolicy("127.0.0.1", port)
+    connection = client._ws
+    original_recv = connection.recv
+
+    def interrupted_recv():
+        connection.recv = lambda: original_recv(timeout=5)
+        raise KeyboardInterrupt
+
+    connection.recv = interrupted_recv
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            client.infer({"tag": 11})
+        with pytest.raises(websockets.exceptions.ConnectionClosed):
+            client.infer({"tag": 22})
+    finally:
         connection.close()
         loop.call_soon_threadsafe(stop.set)
         thread.join(timeout=5)
