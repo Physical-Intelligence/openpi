@@ -1,4 +1,7 @@
+import contextlib
 import logging
+import socket
+import threading
 import time
 from typing import Dict, Optional, Tuple
 
@@ -24,6 +27,9 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
             self._uri += f":{port}"
         self._packer = msgpack_numpy.Packer()
         self._api_key = api_key
+        # The server answers requests in order and without request ids, so a send and its recv must
+        # not interleave with another caller's, or the callers would swap action chunks.
+        self._lock = threading.Lock()
         self._ws, self._server_metadata = self._wait_for_server()
 
     def get_server_metadata(self) -> Dict:
@@ -46,8 +52,17 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
     @override
     def infer(self, obs: Dict) -> Dict:  # noqa: UP006
         data = self._packer.pack(obs)
-        self._ws.send(data)
-        response = self._ws.recv()
+        with self._lock:
+            try:
+                self._ws.send(data)
+                response = self._ws.recv()
+            except BaseException:
+                # The response to this request may still arrive, and the next call would take it for its
+                # own. Drop the connection so that the next call raises instead. Unlike close(), this
+                # does not wait for a server that is busy with inference.
+                with contextlib.suppress(OSError):
+                    self._ws.socket.shutdown(socket.SHUT_RDWR)
+                raise
         if isinstance(response, str):
             # we're expecting bytes; if the server sends a string, it's an error.
             raise RuntimeError(f"Error in inference server:\n{response}")
