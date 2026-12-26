@@ -82,42 +82,21 @@ def preprocess_observation_pytorch(
                     align_corners=False,
                 ).permute(0, 2, 3, 1)  # [b, c, h, w] -> [b, h, w, c]
 
-                # Random rotation (small angles), one angle per example
-                angle = torch.rand(batch_size, device=image.device) * 10 - 5  # Random angle between -5 and 5 degrees
-                angle = torch.where(torch.abs(angle) > 0.1, angle, torch.zeros_like(angle))
-                if torch.any(angle != 0):  # Only rotate if some angle is significant
-                    # Convert to radians, shaped to broadcast over [b, h, w]
-                    angle_rad = (angle * torch.pi / 180.0)[:, None, None]
+                # Broadcast each rotation angle over its image.
+                angle = torch.rand((batch_size,), device=image.device) * 10 - 5
+                radians = (angle * torch.pi / 180.0)[:, None, None]
+                cos_a, sin_a = torch.cos(radians), torch.sin(radians)
 
-                    # Create rotation matrix
-                    cos_a = torch.cos(angle_rad)
-                    sin_a = torch.sin(angle_rad)
+                grid_x = torch.linspace(-1, 1, width, device=image.device)
+                grid_y = torch.linspace(-1, 1, height, device=image.device)
+                grid_y, grid_x = torch.meshgrid(grid_y, grid_x, indexing="ij")
+                grid = torch.stack([grid_x * cos_a - grid_y * sin_a, grid_x * sin_a + grid_y * cos_a], dim=-1)
+                rotated = torch.nn.functional.grid_sample(
+                    image.permute(0, 3, 1, 2), grid, mode="bilinear", padding_mode="zeros", align_corners=False
+                ).permute(0, 2, 3, 1)
 
-                    # Apply rotation using grid_sample
-                    grid_x = torch.linspace(-1, 1, width, device=image.device)
-                    grid_y = torch.linspace(-1, 1, height, device=image.device)
-
-                    # Create meshgrid
-                    grid_y, grid_x = torch.meshgrid(grid_y, grid_x, indexing="ij")
-
-                    # Expand to batch dimension
-                    grid_x = grid_x.unsqueeze(0).expand(image.shape[0], -1, -1)
-                    grid_y = grid_y.unsqueeze(0).expand(image.shape[0], -1, -1)
-
-                    # Apply rotation transformation
-                    grid_x_rot = grid_x * cos_a - grid_y * sin_a
-                    grid_y_rot = grid_x * sin_a + grid_y * cos_a
-
-                    # Stack and reshape for grid_sample
-                    grid = torch.stack([grid_x_rot, grid_y_rot], dim=-1)
-
-                    image = torch.nn.functional.grid_sample(
-                        image.permute(0, 3, 1, 2),  # [b, h, w, c] -> [b, c, h, w]
-                        grid,
-                        mode="bilinear",
-                        padding_mode="zeros",
-                        align_corners=False,
-                    ).permute(0, 2, 3, 1)  # [b, c, h, w] -> [b, h, w, c]
+                # Keep the original pixels for small angles even when another image rotates.
+                image = torch.where(angle.abs()[:, None, None, None] > 0.1, rotated, image)
 
             # Color augmentations for all cameras
             # Random brightness
