@@ -269,9 +269,10 @@ class Pi0FAST(_model.BaseModel):
         # prepare decoding -- final logit decodes the first token
         last_logit = prefix_logits[:, -1:]
         output_tokens = jnp.zeros((last_logit.shape[0], max_decoding_steps))
+        finished = jnp.zeros((last_logit.shape[0], 1), dtype=jnp.bool_)
 
         def step(carry):
-            rng, last_logit, output_tokens, cache, _, step = carry
+            rng, last_logit, output_tokens, cache, finished, step = carry
 
             # Sample token from last logit
             # Split RNG for this step
@@ -282,11 +283,10 @@ class Pi0FAST(_model.BaseModel):
                 lambda _: jnp.argmax(last_logit, axis=-1),
                 operand=None,
             )
+            # Keep the first EOS in each row and zero-pad it while other rows finish.
+            token = jnp.where(finished, 0, token)
+            finished = finished | (token == PALIGEMMA_EOS_TOKEN)
             output_tokens = put_along_last_axis(output_tokens, jnp.broadcast_to(step, (token.shape[0], 1)), token)
-
-            # Check for early stopping --> stop if all batch elements have EOS token
-            has_eos = jnp.any(token == PALIGEMMA_EOS_TOKEN, axis=-1)
-            all_eos = jnp.all(has_eos)
 
             # Decode one step
             token_embedding = self.PaliGemma.llm(token, embed_only=True)
@@ -300,14 +300,14 @@ class Pi0FAST(_model.BaseModel):
                 embedded_prefix=token_embedding, mask=mask, positions=positions, decode=True, kv_cache=cache
             )
 
-            return rng, last_logit, output_tokens, kv_cache, all_eos, step + 1
+            return rng, last_logit, output_tokens, kv_cache, finished, step + 1
 
         def cond(carry):
-            _, _, _, _, all_eos, step = carry
-            return (~all_eos) & (step < max_decoding_steps)
+            _, _, _, _, finished, step = carry
+            return ~jnp.all(finished) & (step < max_decoding_steps)
 
         # Use lax.while_loop so we can jit the full decoding loop.
         _, _, output_tokens, _, _, _ = jax.lax.while_loop(
-            cond, step, (rng, last_logit, output_tokens, kv_cache, False, 0)
+            cond, step, (rng, last_logit, output_tokens, kv_cache, finished, 0)
         )
         return output_tokens
