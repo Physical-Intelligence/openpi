@@ -13,8 +13,6 @@ import json
 import logging
 from pathlib import Path
 
-import tqdm
-
 import openpi.shared.download as download
 
 
@@ -31,6 +29,28 @@ class RLDSDataset:
     version: str
     weight: float
     filter_dict_path: str | None = None
+
+
+def _make_episode_filter(filter_dict: dict[str, list[list[int]]]):
+    """Index the half-open ranges by episode without materializing a string key for every retained frame."""
+    import tensorflow as tf
+
+    if not any(start < end for ranges in filter_dict.values() for start, end in ranges):
+        raise ValueError("The DROID filter contains no frames to sample.")
+
+    # Row zero is empty so episodes missing from the filter pass no frames.
+    episode_rows = tf.lookup.StaticHashTable(
+        tf.lookup.KeyValueTensorInitializer(list(filter_dict), tf.range(1, len(filter_dict) + 1, dtype=tf.int64)),
+        default_value=0,
+    )
+    ranges = tf.ragged.constant([[], *filter_dict.values()], ragged_rank=1, inner_shape=(2,), dtype=tf.int64)
+
+    def keep_frames(episode_key, indices):
+        bounds = ranges[episode_rows.lookup(episode_key)]
+        steps = tf.cast(indices[:, None], bounds.dtype)
+        return tf.reduce_any((steps >= bounds[:, 0]) & (steps < bounds[:, 1]), axis=1)
+
+    return keep_frames
 
 
 class DroidRldsDataset:
@@ -94,23 +114,9 @@ class DroidRldsDataset:
                     filter_dict = json.load(f)
                 logging.info(f"Using filter dictionary with {len(filter_dict)} episodes")
 
-                keys_tensor = []
-                values_tensor = []
-
-                for episode_key, ranges in tqdm.tqdm(filter_dict.items(), desc="Creating idle filter hash table..."):
-                    for start, end in ranges:
-                        for t in range(start, end):
-                            frame_key = f"{episode_key}--{t}"
-                            keys_tensor.append(frame_key)
-                            values_tensor.append(True)
-                self.filter_table = tf.lookup.StaticHashTable(
-                    tf.lookup.KeyValueTensorInitializer(keys_tensor, values_tensor), default_value=False
-                )
-                logging.info("Filter hash table initialized")
+                keep_frames = _make_episode_filter(filter_dict)
             else:
-                self.filter_table = tf.lookup.StaticHashTable(
-                    tf.lookup.KeyValueTensorInitializer([""], [True]), default_value=True
-                )
+                keep_frames = None
 
             def restructure(traj):
                 """Reformat observation and action keys, sample language instruction."""
@@ -140,20 +146,13 @@ class DroidRldsDataset:
                 )[0]
 
                 traj_len = tf.shape(traj["action"])[0]
-                indices = tf.as_string(tf.range(traj_len))
-
-                # Data filtering:
-                # Compute a uniquely-identifying step ID by concatenating the recording folderpath, file path,
-                # and each step's time step index. This will index into the filter hash table, and if it returns true,
-                # then the frame passes the filter.
-                step_id = (
-                    traj["traj_metadata"]["episode_metadata"]["recording_folderpath"]
-                    + "--"
-                    + traj["traj_metadata"]["episode_metadata"]["file_path"]
-                    + "--"
-                    + indices
+                indices = tf.range(traj_len)
+                metadata = traj["traj_metadata"]["episode_metadata"]
+                episode_key = metadata["recording_folderpath"][0] + "--" + metadata["file_path"][0]
+                step_id = episode_key + "--" + tf.as_string(indices)
+                passes_filter = (
+                    keep_frames(episode_key, indices) if keep_frames is not None else tf.ones_like(indices, tf.bool)
                 )
-                passes_filter = self.filter_table.lookup(step_id)
 
                 return {
                     "actions": actions,
