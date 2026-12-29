@@ -1,7 +1,14 @@
 # Training on DROID
 
-Here we describe how to fine-tune the pi0.5 model on the *full* DROID dataset. This is an approximate open-source reproduction of the pi05-DROID training pipeline.
-(small differences in data loading and the used action space) -- For a tutorial on how to fine-tune your model with a smaller, custom dataset collected on the DROID platform, see below.
+Choose a fine-tuning config based on your dataset and the actions you want to predict.
+
+| Config | Dataset | Initial weights and DROID normalization statistics | Arm actions |
+| --- | --- | --- | --- |
+| `pi05_full_droid_finetune` | Full DROID (RLDS) | `pi05_base` | Joint positions converted to deltas from the current state |
+| `pi05_droid_finetune` | [Custom DROID dataset](#fine-tuning-on-custom-droid-datasets) (LeRobot) | `pi05_droid` | Joint velocities from the conversion script |
+
+Both configs keep the eighth action as the gripper position. The released `pi05_droid` checkpoint was trained with joint velocities.
+The full DROID recipe approximates that training setup using joint position targets to simplify evaluation in simulation.
 
 In contrast to the rest of openpi, which uses LeRobot for data loading, we need to use RLDS as the data format for full DROID training (since at the moment LeRobot isn't scalable enough 
 for larger datasets like DROID -- they are working on improving it though). Below, we provide instructions for updating your openpi environment for RLDS data loading and where to download the DROID dataset.
@@ -31,7 +38,11 @@ You will need 1.8TB of disk storage to download the DROID RLDS dataset.
 
 First, change the `rlds_data_dir` path in your `TrainConfig` to the directory that you downloaded the `droid` dataset into (see [src/openpi/training/config.py](src/openpi/training/config.py)).
 
-Then, compute normalization statistics (this will take ~10 minutes):
+The default config already loads DROID normalization statistics from the `pi05_base` checkpoint. You can go straight to training.
+
+To use locally computed statistics instead, unset `assets_dir` in the `AssetsConfig` for `pi05_full_droid_finetune`, keep `asset_id="droid"`, and run the command below.
+It writes to `assets/pi05_full_droid_finetune/droid/` by default. An explicit `assets_dir` takes precedence over this directory.
+
 ```bash
 uv run --group rlds scripts/compute_norm_stats.py --config-name pi05_full_droid_finetune --max-frames 10_000_000
 ```
@@ -40,11 +51,6 @@ Run training:
 ```bash
 XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 uv run --group rlds scripts/train.py pi05_full_droid_finetune --exp-name=my_experiment --overwrite
 ```
-
-**Note**: The original pi0.5-DROID model was trained with joint velocity actions.
-Joint velocity actions are not compatible with simulated evaluation environments (much harder to simulate). 
-Thus, we do not recommend training with joint velocity actions and instead use joint position actions here.
-
 
 ## Compute Requirements
 
