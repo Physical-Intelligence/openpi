@@ -1,6 +1,8 @@
 import dataclasses
 
 import jax
+import pytest
+import torch
 
 from openpi.models import pi0_config
 from openpi.training import config as _config
@@ -21,6 +23,25 @@ def test_torch_data_loader():
     assert len(batches) == 2
     for batch in batches:
         assert all(x.shape[0] == 4 for x in jax.tree.leaves(batch))
+
+
+def test_torch_data_loader_rejects_short_shard():
+    dataset = range(6)
+    sampler = torch.utils.data.DistributedSampler(dataset, num_replicas=2, rank=0, drop_last=True)
+
+    with pytest.raises(ValueError, match=r"Local batch size \(4\).*sampler size \(3\)"):
+        _data_loader.TorchDataLoader(dataset, local_batch_size=4, sampler=sampler, framework="pytorch")
+
+
+def test_torch_data_loader_repeats_full_shard():
+    dataset = range(8)
+    sampler = torch.utils.data.DistributedSampler(dataset, num_replicas=2, rank=1, shuffle=False, drop_last=True)
+
+    loader = _data_loader.TorchDataLoader(
+        dataset, local_batch_size=4, sampler=sampler, num_batches=2, framework="pytorch"
+    )
+
+    assert [batch.tolist() for batch in loader] == [[1, 3, 5, 7], [1, 3, 5, 7]]
 
 
 def test_torch_data_loader_infinite():
