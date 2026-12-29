@@ -1,4 +1,4 @@
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Sequence, Sized
 import logging
 import multiprocessing
 import os
@@ -414,6 +414,9 @@ class TorchDataLoader:
 
         if len(dataset) < local_batch_size:
             raise ValueError(f"Local batch size ({local_batch_size}) is larger than the dataset size ({len(dataset)}).")
+        # With drop_last=True, a short shard would restart forever without yielding a batch.
+        if isinstance(sampler, Sized) and len(sampler) < local_batch_size:
+            raise ValueError(f"Local batch size ({local_batch_size}) is larger than the sampler size ({len(sampler)}).")
 
         # Store sharding - None for PyTorch, JAX sharding for JAX
         self._sharding = sharding
