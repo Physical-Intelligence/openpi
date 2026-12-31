@@ -59,6 +59,7 @@ class GemmaRMSNorm(nn.Module):
             self.dense = nn.Linear(cond_dim, dim * 3, bias=True)
             # Initialize with zeros (matches source implementation)
             nn.init.zeros_(self.dense.weight)
+            nn.init.zeros_(self.dense.bias)
         else:
             self.weight = nn.Parameter(torch.zeros(dim, dtype=torch.bfloat16))
             self.dense = None
@@ -104,10 +105,9 @@ class GemmaRMSNorm(nn.Module):
         return normed_inputs.to(dtype), gate.to(dtype)
 
     def extra_repr(self):
-        repr_str = f"{tuple(self.weight.shape)}, eps={self.eps}"
         if self.dense is not None:
-            repr_str += f", adaptive=True, cond_dim={self.cond_dim}"
-        return repr_str
+            return f"({self.dim},), eps={self.eps}, adaptive=True, cond_dim={self.cond_dim}"
+        return f"{tuple(self.weight.shape)}, eps={self.eps}"
 
 
 class GemmaMLP(nn.Module):
@@ -411,8 +411,12 @@ class GemmaPreTrainedModel(PreTrainedModel):
             if module.padding_idx is not None:
                 module.weight.data[module.padding_idx].zero_()
         elif isinstance(module, GemmaRMSNorm):
-            if hasattr(module, 'weight'):
-                module.weight.data.fill_(1.0)
+            if getattr(module, "weight", None) is not None:
+                module.weight.data.zero_()
+            if module.dense is not None:
+                module.dense.weight.data.zero_()
+                if module.dense.bias is not None:
+                    module.dense.bias.data.zero_()
 
 
 @auto_docstring
