@@ -43,7 +43,7 @@ COPY ./packages/openpi-client/pyproject.toml /tmp/openpi-client/pyproject.toml
 
 # Install python dependencies.
 RUN uv venv --python 3.8 $UV_PROJECT_ENVIRONMENT
-# Reuse the Python 3.8 setuptools pin in isolated builds (e.g. evdev).
+# Constrain setuptools in isolated builds for Python 3.8 compatibility.
 RUN grep '^setuptools==' /tmp/requirements.txt > /tmp/build-constraints.txt && \
     uv pip sync --build-constraint /tmp/build-constraints.txt \
         /tmp/requirements.txt /tmp/requirements-libero.txt /tmp/openpi-client/pyproject.toml \
