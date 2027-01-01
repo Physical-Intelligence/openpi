@@ -187,6 +187,16 @@ We provide more examples for how to fine-tune and run inference with our models 
 - [ALOHA Real](examples/aloha_real)
 - [UR5](examples/ur5)
 
+#### Bimanual YAM (RoboColosseum)
+
+[![π0.5 on RoboColosseum YAM, 93.6% success after fine-tuning](https://img.shields.io/badge/RoboColosseum%20%C2%B7%20YAM-93.6%25%20success-096B60)](https://physicalysis.com/tools/robocolosseum?arm=yam&model=pi05)
+
+RoboColosseum fine-tuned `pi05_base` separately for five bimanual tasks. π0.5 completed **117 of 125 trials**, the highest observed success rate among the five policies on YAM ([Table 2](https://arxiv.org/html/2611.02497v1#S4.T2)).
+
+The [`pi05_yam` config](https://github.com/RoboColosseum/robocolosseum-finetune-yam/blob/ed7733fc5392801f83e30432e63182769d177e44/configs/openpi/yam.py) sets `adapt_to_pi=False` to skip ALOHA joint and gripper conversions. The [launcher](https://github.com/RoboColosseum/robocolosseum-finetune-yam/blob/ed7733fc5392801f83e30432e63182769d177e44/configs/openpi/run.py) registers it at runtime. See the [training script](https://github.com/RoboColosseum/robocolosseum-finetune-yam/blob/ed7733fc5392801f83e30432e63182769d177e44/scripts/train/pi05.sh) and [cup-stacking checkpoint](https://huggingface.co/RoboColosseum/yam-cups-pi0.5/tree/a94aadc2534e32b834bbb8c673a66d85180f30d4).
+
+[Review the 18 successful cup stacks and 7 misses on Physicalysis](https://physicalysis.com/tools/robocolosseum?arm=yam&model=pi05&task=cups).
+
 ## PyTorch Support
 
 openpi now provides PyTorch implementations of π₀ and π₀.₅ models alongside the original JAX versions! The PyTorch implementation has been validated on the LIBERO benchmark (both inference and finetuning). A few features are currently not supported (this may change in the future):
