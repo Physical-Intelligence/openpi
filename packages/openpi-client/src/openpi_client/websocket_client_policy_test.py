@@ -78,6 +78,43 @@ def test_concurrent_infer_returns_each_callers_own_actions():
         thread.join(timeout=5)
 
 
+def test_concurrent_infer_does_not_mix_observations_while_packing():
+    loop, stop, port, thread = _start_echo_server()
+    client = WebsocketClientPolicy("127.0.0.1", port)
+    connection = client._ws
+    original_recv = connection.recv
+    connection.recv = lambda: original_recv(timeout=5)
+    packing, release = threading.Event(), threading.Event()
+
+    # Hold the first caller halfway through packing. The packer has one buffer, so without the lock the
+    # second caller packs into the first one's observation.
+    class GatedArray(np.ndarray):
+        def tobytes(self, *args, **kwargs):
+            packing.set()
+            assert release.wait(timeout=10)
+            return super().tobytes(*args, **kwargs)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            a = executor.submit(client.infer, {"tag": np.array(11).view(GatedArray)})
+            try:
+                assert packing.wait(timeout=5)
+                b = executor.submit(client.infer, {"tag": np.array(22)})
+                try:
+                    b.result(timeout=1)
+                except FutureTimeoutError:
+                    pass  # blocked behind the first call, as it should be
+            finally:
+                release.set()
+            actual = (int(a.result(timeout=5)["actions"][0, 0]), int(b.result(timeout=5)["actions"][0, 0]))
+        assert actual == (11, 22)
+    finally:
+        release.set()
+        connection.close()
+        loop.call_soon_threadsafe(stop.set)
+        thread.join(timeout=5)
+
+
 def test_interrupted_infer_does_not_leave_its_response_for_the_next_call():
     loop, stop, port, thread = _start_echo_server()
     client = WebsocketClientPolicy("127.0.0.1", port)

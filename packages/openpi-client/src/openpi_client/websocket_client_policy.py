@@ -28,7 +28,8 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
         self._packer = msgpack_numpy.Packer()
         self._api_key = api_key
         # The server answers requests in order and without request ids, so a send and its recv must
-        # not interleave with another caller's, or the callers would swap action chunks.
+        # not interleave with another caller's, or the callers would swap action chunks. The packer
+        # has one buffer, so the lock covers packing as well.
         self._lock = threading.Lock()
         self._ws, self._server_metadata = self._wait_for_server()
 
@@ -51,8 +52,8 @@ class WebsocketClientPolicy(_base_policy.BasePolicy):
 
     @override
     def infer(self, obs: Dict) -> Dict:  # noqa: UP006
-        data = self._packer.pack(obs)
         with self._lock:
+            data = self._packer.pack(obs)
             try:
                 self._ws.send(data)
                 response = self._ws.recv()
